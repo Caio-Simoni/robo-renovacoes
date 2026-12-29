@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import time
 import unicodedata
+from pathlib import Path
 
 from pywinauto import Desktop
 from pywinauto.findwindows import find_elements
@@ -274,14 +275,74 @@ def fechar_se_aparecer(titulo: str, espera: float = 1.5) -> bool:
 # Campos
 # ---------------------------------------------------------------------------
 
+def _pid_da_janela(handle: int) -> int:
+    """PID do processo dono de uma janela (0 se ela ja nao existe)."""
+    import ctypes
+
+    pid = ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+    return pid.value
+
+
 def _pid_da_janela_em_foco() -> int:
     """PID do dono da janela que esta em primeiro plano no Windows."""
     import ctypes
 
-    handle = ctypes.windll.user32.GetForegroundWindow()
-    pid = ctypes.c_ulong()
-    ctypes.windll.user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
-    return pid.value
+    return _pid_da_janela(ctypes.windll.user32.GetForegroundWindow())
+
+
+def _programa_do_pid(pid: int) -> str:
+    """Nome do executavel do processo, em minusculas. Vazio se nao der para saber."""
+    import ctypes
+    from ctypes import wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        alca = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not alca:
+            return ""
+        try:
+            tamanho = wintypes.DWORD(1024)
+            caminho = ctypes.create_unicode_buffer(tamanho.value)
+            if not kernel.QueryFullProcessImageNameW(alca, 0, caminho, ctypes.byref(tamanho)):
+                return ""
+            return Path(caminho.value).name.lower()
+        finally:
+            kernel.CloseHandle(alca)
+    except Exception:
+        return ""
+
+
+def alca_de(jan) -> int:
+    """
+    O numero da janela, para perguntar depois se ela ainda existe.
+
+    Tem de ser guardado ANTES do clique: com a janela ja fechada, o pywinauto
+    gasta o tempo de espera inteiro procurando e levanta erro.
+    """
+    try:
+        return int(jan.handle or 0)
+    except Exception:
+        return 0
+
+
+def fechou(alca: int) -> bool:
+    """
+    A janela deixou de existir? So diz sim com certeza.
+
+    "Nao achei a tela" pode ser tela lenta; aqui e o Windows afirmando que
+    aquela janela acabou.
+    """
+    import ctypes
+
+    return bool(alca) and not ctypes.windll.user32.IsWindow(alca)
 
 
 def garantir_foco(jan) -> None:
@@ -370,6 +431,19 @@ def _destravar_se_preciso() -> bool:
         return False
 
 
+# So desta maquina: serve para descobrir onde o tempo vai embora.
+ARQUIVO_TEMPOS = Path(__file__).parent / "tempos.csv"
+
+
+def cronometrar(onde: str, inicio: float, detalhe: str = "") -> None:
+    """Anota quanto durou um passo. So nomes fixos: nunca contrato nem nome."""
+    try:
+        with open(ARQUIVO_TEMPOS, "a", encoding="utf-8") as saida:
+            saida.write(f"{onde};{detalhe};{time.time() - inicio:.2f}\n")
+    except OSError:
+        pass
+
+
 def escrever(jan, control_id: int, texto: str) -> None:
     """
     Escreve num campo e confere se o valor entrou.
@@ -382,6 +456,7 @@ def escrever(jan, control_id: int, texto: str) -> None:
     """
     from pywinauto import keyboard
 
+    inicio = time.time()
     controle = campo(jan, control_id)
 
     # Tres rodadas: o Clarion as vezes ignora a escrita em silencio, e uma
@@ -391,6 +466,7 @@ def escrever(jan, control_id: int, texto: str) -> None:
         try:
             controle.set_edit_text(texto)
             if _esperar_valor(controle, texto):
+                cronometrar(f"campo {control_id}", inicio, f"mensagem, tentativa {tentativa}")
                 return
         except Exception:
             pass
@@ -415,6 +491,7 @@ def escrever(jan, control_id: int, texto: str) -> None:
             pass
 
         if _esperar_valor(controle, texto):
+            cronometrar(f"campo {control_id}", inicio, f"teclado, tentativa {tentativa}")
             return
         time.sleep(0.4)
 
@@ -858,12 +935,33 @@ TEXTO_DIALOGO = 65535
 
 
 def dialogos_abertos() -> list[tuple[object, str]]:
-    """Lista as caixas de dialogo abertas, com o texto de cada uma."""
+    """
+    Lista as caixas de dialogo do i-Manager, com o texto de cada uma.
+
+    SO as do i-Manager. A classe #32770 e a de qualquer caixa do Windows: sem
+    olhar o dono, o robo respondia "Sim" para o Excel, para o antivirus e para
+    o aviso da propria janela dele.
+
+    O dono certo e o processo da janela "[Principal]". Se ela nao estiver na
+    tela (o i-Manager abrindo, fechando ou travado), valem as caixas do
+    tvcontrol.exe, que e quem sustenta as janelas dele: devolver nenhuma faria
+    o exigir_tela_livre() dizer "tela livre" com um aviso aberto bem ali.
+    """
+    janelas = find_elements(backend=config.BACKEND, top_level_only=True, visible_only=True)
+    suspeitas = [e for e in janelas if e.class_name == CLASSE_DIALOGO]
+    if not suspeitas:
+        return []  # o caso normal: nem chega a perguntar de quem e
+
+    donos = {_pid_da_janela(e.handle) for e in janelas if e.name and "[Principal]" in e.name}
+    donos.discard(0)
+
     caixas = []
-    for elemento in find_elements(
-        backend=config.BACKEND, top_level_only=True, visible_only=True
-    ):
-        if elemento.class_name != CLASSE_DIALOGO:
+    for elemento in suspeitas:
+        pid = _pid_da_janela(elemento.handle)
+        if donos:
+            if pid not in donos:
+                continue
+        elif _programa_do_pid(pid) != config.PROCESSO:
             continue
         campos = mapa_de_campos(elemento.handle)
         texto = campos.get(TEXTO_DIALOGO, "") or (elemento.name or "")

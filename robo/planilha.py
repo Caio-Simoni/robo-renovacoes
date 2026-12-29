@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import io
 import unicodedata
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,28 +52,50 @@ def normalizar(texto) -> str:
     return "".join(c for c in sem_acento.lower() if c.isalnum())
 
 
-def _combina(cabecalho: str, candidato: str) -> bool:
-    """Casa cabecalho com candidato, tolerando abreviacao dos dois lados."""
+def _parecenca(cabecalho: str, candidato: str) -> int:
+    """
+    3: titulo igual. 2: comeca com o candidato. 1: e abreviacao dele. 0: nada.
+
+    Abreviacao so com tres letras ou mais: uma coluna "N" ou "No" (numero da
+    linha) passava por "nome", e o robo lia 1, 2, 3 como nome do assinante.
+    """
     a, b = normalizar(cabecalho), normalizar(candidato)
     if not a or not b:
-        return False
-    return a.startswith(b) or b.startswith(a)
+        return 0
+    if a == b:
+        return 3
+    if a.startswith(b):
+        return 2
+    return 1 if len(a) >= 3 and b.startswith(a) else 0
+
+
+def _combina(cabecalho: str, candidato: str) -> bool:
+    """O titulo serve para este candidato, de algum jeito?"""
+    return _parecenca(cabecalho, candidato) > 0
 
 
 def mapear_colunas(cabecalhos: list[str]) -> dict[str, int]:
-    """Descobre em qual indice esta cada campo. Uma coluna nao serve a dois campos."""
-    mapa: dict[str, int] = {}
-    usados: set[int] = set()
+    """
+    Descobre em qual indice esta cada campo. Uma coluna nao serve a dois campos.
 
-    for campo, candidatos in COLUNAS.items():
-        for candidato in candidatos:  # do mais especifico para o mais generico
-            for indice, cabecalho in enumerate(cabecalhos):
-                if indice not in usados and _combina(cabecalho, candidato):
-                    mapa[campo] = indice
-                    usados.add(indice)
-                    break
+    Primeiro todos os titulos exatos, depois os que comecam com o candidato, e
+    so no fim as abreviacoes: "Contrato assinado" antes de "Contrato" nao pode
+    ganhar da coluna certa.
+    """
+    mapa: dict[str, int] = {}
+    for grau in (3, 2, 1):
+        for campo, candidatos in COLUNAS.items():
             if campo in mapa:
-                break
+                continue
+            achados = (
+                indice
+                for candidato in candidatos  # do mais especifico para o mais generico
+                for indice, cabecalho in enumerate(cabecalhos)
+                if indice not in mapa.values() and _parecenca(cabecalho, candidato) == grau
+            )
+            indice = next(achados, None)
+            if indice is not None:
+                mapa[campo] = indice
     return mapa
 
 
@@ -159,16 +183,7 @@ class Renovacao:
 
 def carregar(caminho: str | Path) -> tuple[list[Renovacao], dict[str, int], list[str]]:
     """Le a planilha e devolve (renovacoes, mapa de colunas, cabecalhos)."""
-    caminho = Path(caminho)
-    if not caminho.exists():
-        raise FileNotFoundError(f"Planilha nao encontrada: {caminho}")
-
-    if caminho.suffix.lower() in (".xlsx", ".xlsm"):
-        linhas = _ler_xlsx(caminho)
-    elif caminho.suffix.lower() in (".csv", ".txt"):
-        linhas = _ler_csv(caminho)
-    else:
-        raise ValueError(f"Formato nao suportado: {caminho.suffix} (use .xlsx ou .csv)")
+    linhas = ler_linhas(caminho)
 
     if not linhas:
         raise ValueError("Planilha vazia.")
@@ -235,29 +250,123 @@ def carregar(caminho: str | Path) -> tuple[list[Renovacao], dict[str, int], list
     return renovacoes, mapa, cabecalhos
 
 
-def _ler_xlsx(caminho: Path) -> list[list]:
+def ler_linhas(caminho: str | Path) -> list[list]:
+    """As linhas da planilha como estao, titulo incluido. Erro sempre em ValueError claro."""
+    caminho = Path(caminho)
+    if not caminho.exists():
+        raise FileNotFoundError(f"Planilha nao encontrada: {caminho}")
+
+    extensao = caminho.suffix.lower()
+    if extensao in (".xlsx", ".xlsm"):
+        return _ler_xlsx(caminho)
+    if extensao in (".csv", ".txt"):
+        return _ler_csv(caminho)
+    raise ValueError(f"Formato não suportado: {caminho.suffix} (use .xlsx ou .csv)")
+
+
+def _bytes_do_arquivo(caminho: Path) -> bytes:
+    """
+    Le tudo e solta o arquivo na hora.
+
+    Trabalhar com ele aberto prendia a planilha: se a leitura falhasse no meio,
+    a atendente nao conseguia nem apagar nem salvar por cima.
+    """
+    try:
+        dados = caminho.read_bytes()
+    except OSError as erro:
+        raise ValueError(
+            f"Não consegui ler {caminho.name}: outro programa está usando a planilha, "
+            "ou ela não está neste computador."
+        ) from erro
+    if not dados:
+        raise ValueError("Planilha vazia.")
+    return dados
+
+
+def _o_que_e(dados: bytes) -> str:
+    """O formato de verdade, pelo conteudo. A extensao e so um nome."""
+    if dados.startswith(b"PK"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(dados)) as pacote:
+                nomes = set(pacote.namelist())
+        except zipfile.BadZipFile:
+            return "danificado"
+        if "xl/workbook.xml" in nomes:
+            return "xlsx"
+        return "do LibreOffice (.ods)" if "content.xml" in nomes else "um arquivo compactado"
+    if dados.startswith(b"\xd0\xcf\x11\xe0"):
+        return "um Excel antigo (.xls) ou com senha"
+    if dados.startswith(b"%PDF"):
+        return "um PDF"
+    if dados.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<":
+        return "uma página da internet"
+    return "texto"
+
+
+def abrir_livro(caminho: str | Path, **opcoes):
+    """load_workbook que diz o que o arquivo e, em vez de BadZipFile ou KeyError."""
     from openpyxl import load_workbook
 
-    livro = load_workbook(caminho, data_only=True, read_only=True)
-    aba = livro.active
-    linhas = [list(linha) for linha in aba.iter_rows(values_only=True)]
-    livro.close()
-    return linhas
+    caminho = Path(caminho)
+    dados = _bytes_do_arquivo(caminho)
+    formato = _o_que_e(dados)
+    if formato == "danificado":
+        raise ValueError(f"O arquivo {caminho.name} está danificado. Baixe de novo.")
+    if formato != "xlsx":
+        raise ValueError(
+            f"O arquivo {caminho.name} termina em {caminho.suffix}, mas por dentro é {formato}. "
+            "Salve de novo como Excel (.xlsx)."
+        )
+    try:
+        return load_workbook(io.BytesIO(dados), **opcoes)
+    except Exception as erro:  # o openpyxl quebra de muitos jeitos com miolo ruim
+        raise ValueError(
+            f"O arquivo {caminho.name} está danificado ({type(erro).__name__}). Baixe de novo."
+        ) from erro
+
+
+def _ler_xlsx(caminho: Path) -> list[list]:
+    livro = abrir_livro(caminho, data_only=True, read_only=True)
+    try:
+        aba = livro.active
+        if not hasattr(aba, "reset_dimensions"):
+            raise ValueError(f"O arquivo {caminho.name} abre num gráfico, e não numa lista.")
+        # O tamanho escrito no arquivo pode mentir (alguns programas gravam
+        # A1:H2 numa lista de 200), e o openpyxl acreditava: sobrava cliente
+        # sem abrir, sem aviso nenhum.
+        aba.reset_dimensions()
+        return [list(linha) for linha in aba.iter_rows(values_only=True)]
+    except ValueError:
+        raise
+    except Exception as erro:
+        raise ValueError(
+            f"O arquivo {caminho.name} está danificado ({type(erro).__name__}). Baixe de novo."
+        ) from erro
+    finally:
+        livro.close()
 
 
 def _ler_csv(caminho: Path) -> list[list]:
+    dados = _bytes_do_arquivo(caminho)
+    formato = _o_que_e(dados)
+    if formato != "texto":
+        raise ValueError(
+            f"O arquivo {caminho.name} termina em {caminho.suffix}, mas por dentro é "
+            f"{'Excel (.xlsx)' if formato == 'xlsx' else formato}. Salve de novo como Excel (.xlsx)."
+        )
     for codificacao in ("utf-8-sig", "latin-1"):
         try:
-            with open(caminho, encoding=codificacao, newline="") as arquivo:
-                amostra = arquivo.read(4096)
-                arquivo.seek(0)
-                try:
-                    dialeto = csv.Sniffer().sniff(amostra, delimiters=",;\t")
-                except csv.Error:
-                    dialeto = csv.excel
-                return [linha for linha in csv.reader(arquivo, dialeto)]
+            texto = dados.decode(codificacao)
         except UnicodeDecodeError:
             continue
+        try:
+            dialeto = csv.Sniffer().sniff(texto[:4096], delimiters=",;\t")
+        except csv.Error:
+            dialeto = csv.excel
+        try:
+            return list(csv.reader(io.StringIO(texto, newline=""), dialeto))
+        except csv.Error as erro:
+            raise ValueError(f"O arquivo {caminho.name} está danificado ({erro}).") from erro
     raise ValueError("Nao consegui ler o CSV (codificacao desconhecida).")
 
 

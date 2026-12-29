@@ -143,12 +143,30 @@ def conferir() -> None:
         )
 
 
+def inicio_do_processo() -> float:
+    """Quando este programa comecou, no mesmo relogio da data dos arquivos."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    inicio, *outros = (wintypes.FILETIME() for _ in range(4))
+    if not k.GetProcessTimes(k.GetCurrentProcess(), ctypes.byref(inicio), *map(ctypes.byref, outros)):
+        return 0.0  # sem saber, nao apaga pedido nenhum
+    return ((inicio.dwHighDateTime << 32) + inicio.dwLowDateTime) / 1e7 - 11644473600
+
+
 def limpar() -> None:
-    """Zera o pedido. Uma parada da rodada anterior nao pode valer para esta."""
-    global _nivel
-    with _trava:
-        _nivel = NENHUM
-    ARQUIVO.unlink(missing_ok=True)
+    """
+    Apaga o pedido que sobrou da rodada ANTERIOR, e so ele.
+
+    O robo leva alguns segundos para carregar. Quem clicar em Parar nesse
+    intervalo escreve o parar.txt depois de este processo nascer: esse pedido
+    e desta rodada e tem de valer.
+    """
+    try:
+        if ARQUIVO.stat().st_mtime < inicio_do_processo():
+            ARQUIVO.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------

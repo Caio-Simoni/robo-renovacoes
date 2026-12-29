@@ -9,7 +9,7 @@ esta reunido aqui, para nao precisar mexer no codigo do robo.
 # Versao do robo. Aparece no rodape da janela, para dar para saber, olhando a
 # tela, se uma maquina ficou com copia antiga. SUBIR A CADA MUDANCA
 # distribuida - senao o numero mente, que e pior do que nao ter numero.
-VERSAO = "1.21"
+VERSAO = "1.24"
 DATA_VERSAO = "29/12/2026"
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,8 @@ As regras, em ordem de importancia:
   4. So troca depois de testar: a versao nova e montada inteira numa pasta a
      parte e tem de carregar ali. Se nao carregar, a instalacao fica como esta.
   5. Troca tudo ou nada: se a copia falhar no meio, os arquivos antigos voltam.
+  6. A versao nova passa por uma prova: se a janela dela nao abrir, a anterior
+     volta sozinha e aquela publicacao nao e tentada de novo (ver voltar()).
 
 Vale a versao publicada, e nao "a maior": e assim que se volta atras. Se a
 1.22 sair ruim, basta publicar a 1.21 de novo e todas as maquinas retornam.
@@ -33,23 +35,28 @@ import datetime as dt
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 
 PASTA = Path(__file__).resolve().parent
 TRABALHO = PASTA / "_atualizacao"
 ENDERECO = "https://raw.githubusercontent.com/Caio-Simoni/robo-renovacoes/"
 
-ESPERA_CONSULTA = 4   # segundos; e o maximo que a abertura atrasa sem internet
+# O limite de cada conexao vale por endereco, e o GitHub tem varios: 4 s ja
+# viraram 16. Por isso cada etapa tem tambem um prazo TOTAL, em segundos.
+ESPERA_CONSULTA = 4
 ESPERA_ARQUIVO = 15
+PRAZO_CONSULTA = 6    # e o maximo que a abertura atrasa sem internet
+PRAZO_BAIXAR = 60
 TAMANHO_MAXIMO = 5_000_000
 
 NADA, ATUALIZADO, SAIR = "nada", "atualizado", "sair"
@@ -59,19 +66,33 @@ NADA, ATUALIZADO, SAIR = "nada", "atualizado", "sair"
 PROTEGIDOS = {
     "registro.csv", "canal.txt", "parar.txt", "erro.txt",
     "diagnostico-instalacao.txt",
+    "fim.json", "andamento.json", "fim.json.tmp", "andamento.json.tmp", "tempos.csv",
+    "rodada.log", "conferencia.log", "resultado.log", "rodada.json",
 }
-EXTENSOES = {".py", ".pyw", ".bat", ".ps1", ".txt", ".md", ".png", ".ttf"}
+EXTENSOES = {
+    ".py", ".pyw", ".bat", ".ps1", ".txt", ".md", ".png", ".ttf",
+    ".html", ".css", ".js", ".json", ".ico", ".webp", ".woff2", ".svg",
+}
 
-# Tem de carregar na versao nova antes de ela valer.
+# Tem de carregar na versao nova antes de ela valer. Os modulos que nasceram
+# depois da 1.21 so sao cobrados se vierem no pacote: exigir sempre impediria de
+# voltar para uma versao antiga. Se um deles faltar por engano numa versao que
+# precisa dele, o import do robo ja acusa.
 TESTE_DE_CARGA = (
-    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "import sys, os; p = sys.argv[1]; sys.path.insert(0, p); "
     "import config, parada, planilha, ui, robo, resultado, interface, "
-    "atualizador, abrir_janela"
+    "atualizador, abrir_janela; "
+    "[__import__(m) for m in ('registro', 'motivos', 'continuacao', 'ana_planilha', 'ana', 'janela', 'avisar', 'ambiente') "
+    "if os.path.exists(os.path.join(p, m + '.py'))]"
 )
 
 
 class Recusada(Exception):
-    """A versao publicada nao passou na conferencia."""
+    """A versao publicada nao passou na conferencia. Nao adianta tentar de novo."""
+
+
+class Adiada(Exception):
+    """Nao deu agora (rede lenta, download cortado). Na proxima abertura tenta de novo."""
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +179,31 @@ def _baixar(caminho: str, espera: int) -> bytes:
     return dados
 
 
+def _com_prazo(funcao, prazo: float, o_que: str):
+    """
+    Roda `funcao` e desiste depois do prazo total.
+
+    Numa thread daemon, e nao num executor: o executor espera as threads dele
+    na saida do programa, e uma conexao presa seguraria a janela ao fechar.
+    """
+    caixa: queue.Queue = queue.Queue()
+
+    def rodar() -> None:
+        try:
+            caixa.put((funcao(), None))
+        except BaseException as erro:
+            caixa.put((None, erro))
+
+    threading.Thread(target=rodar, daemon=True).start()
+    try:
+        valor, erro = caixa.get(timeout=prazo)
+    except queue.Empty:
+        raise Adiada(f"{o_que} passou de {prazo:g} s") from None
+    if erro is not None:
+        raise erro
+    return valor
+
+
 def _conferir_lista(ficha: dict) -> None:
     """A lista so pode trazer arquivo de programa, e so para dentro da pasta."""
     if not re.fullmatch(r"[0-9a-f]{40}", ficha["commit"]):
@@ -181,22 +227,57 @@ def _conferir_lista(ficha: dict) -> None:
 def _montar(ficha: dict, destino: Path) -> list[str]:
     """Monta a versao nova inteira em `destino`. Devolve os nomes que mudaram."""
 
-    def um(nome: str) -> str | None:
+    def um(nome: str) -> tuple[bytes, bool]:
         esperado = ficha["arquivos"][nome]
         atual = PASTA / nome
         dados = atual.read_bytes() if atual.is_file() else None
         mudou = dados is None or hashlib.sha256(dados).hexdigest() != esperado
         if mudou:
             dados = _baixar(f"{ficha['commit']}/robo/{nome}", ESPERA_ARQUIVO)
+            # Conexao cortada entrega meio arquivo sem erro nenhum. E defeito da
+            # rede, nao da versao: recusar aqui prendia a maquina na antiga.
             if hashlib.sha256(dados).hexdigest() != esperado:
-                raise Recusada(f"{nome}: chegou diferente do publicado")
+                raise Adiada(f"{nome}: chegou diferente do publicado")
+        return dados, mudou
+
+    fila: queue.Queue = queue.Queue()
+    prontos: queue.Queue = queue.Queue()
+    for nome in ficha["arquivos"]:
+        fila.put(nome)
+
+    def trabalhar() -> None:
+        while True:
+            try:
+                nome = fila.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                prontos.put((nome, um(nome), None))
+            except BaseException as erro:
+                prontos.put((nome, None, erro))
+                return
+
+    for _ in range(8):
+        threading.Thread(target=trabalhar, daemon=True).start()
+
+    # So esta linha de execucao grava no disco: uma conexao que sobrou depois do
+    # prazo nao mexe mais em nada.
+    mudaram: list[str] = []
+    limite = time.monotonic() + PRAZO_BAIXAR
+    for _ in ficha["arquivos"]:
+        try:
+            nome, resposta, erro = prontos.get(timeout=max(0.01, limite - time.monotonic()))
+        except queue.Empty:
+            raise Adiada(f"baixar passou de {PRAZO_BAIXAR:g} s") from None
+        if erro is not None:
+            raise erro
+        dados, mudou = resposta
         alvo = destino / nome
         alvo.parent.mkdir(parents=True, exist_ok=True)
         alvo.write_bytes(dados)
-        return nome if mudou else None
-
-    with ThreadPoolExecutor(8) as varios:
-        return [n for n in varios.map(um, ficha["arquivos"]) if n]
+        if mudou:
+            mudaram.append(nome)
+    return mudaram
 
 
 def _testar_carga(pasta: Path) -> None:
@@ -252,6 +333,62 @@ def _trocar(nova: Path, mudaram: list[str]) -> None:
         raise
 
 
+# ---------------------------------------------------------------------------
+# A prova da versao nova
+# ---------------------------------------------------------------------------
+# Carregar nao garante que a janela abre. Entre a troca e a janela ficar de pe,
+# este arquivo diz que a versao esta em prova e o que fazer para desfazer.
+
+def _arquivo_da_prova() -> Path:
+    return TRABALHO / "em-prova.json"
+
+
+def _comecar_prova(ficha: dict, anterior: str, mudaram: list[str]) -> None:
+    dados = {"commit": ficha["commit"], "versao": ficha["versao"], "anterior": anterior,
+             "mudaram": mudaram}
+    _arquivo_da_prova().write_text(json.dumps(dados), encoding="utf-8")
+
+
+def em_prova() -> bool:
+    return _arquivo_da_prova().is_file()
+
+
+def confirmar() -> None:
+    """A janela da versao nova abriu: ela fica."""
+    try:
+        _arquivo_da_prova().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def voltar(motivo: str) -> bool:
+    """
+    Desfaz a ultima atualizacao e recusa aquela publicacao.
+
+    Devolve False se nao ha o que desfazer. A pasta `anterior` e copiada, e nao
+    movida: se faltar luz aqui no meio, a proxima abertura refaz.
+    """
+    try:
+        prova = json.loads(_arquivo_da_prova().read_text(encoding="utf-8"))
+        anterior = TRABALHO / "anterior"
+        for nome in sorted(prova["mudaram"], key=lambda n: n == "config.py"):
+            guardado, alvo = anterior / nome, PASTA / nome
+            if not guardado.is_file():
+                alvo.unlink(missing_ok=True)  # nasceu na versao nova
+            elif not alvo.is_file() or alvo.read_bytes() != guardado.read_bytes():
+                provisorio = alvo.with_name(alvo.name + ".volta")
+                shutil.copy2(guardado, provisorio)
+                _trocar_um(provisorio, alvo)
+        (TRABALHO / "recusada.txt").write_text(prova["commit"], encoding="utf-8")
+        confirmar()
+        anotar(f"versao {prova['versao']} RECUSADA, a janela nao abriu: {motivo}. "
+               f"Voltei para a {prova['anterior']}")
+        return True
+    except Exception as erro:
+        anotar(f"nao consegui voltar a versao anterior: {type(erro).__name__}: {erro}")
+        return False
+
+
 def _avisar_na_tela(versao: str):
     """Janelinha de espera. Se nao der para mostrar, atualiza sem ela."""
     try:
@@ -298,7 +435,8 @@ def atualizar() -> str:
         if em_uso():
             return NADA
 
-        ficha = json.loads(_baixar(f"main/{canal()}.json", ESPERA_CONSULTA))
+        ficha = json.loads(_com_prazo(
+            lambda: _baixar(f"main/{canal()}.json", ESPERA_CONSULTA), PRAZO_CONSULTA, "a consulta"))
         instalada = versao_instalada()
         if ficha["versao"] == instalada:
             return NADA
@@ -318,6 +456,10 @@ def atualizar() -> str:
         if em_uso():  # abriram uma rodada enquanto baixava
             return NADA
         _trocar(nova, mudaram)
+        try:
+            _comecar_prova(ficha, instalada, mudaram)
+        except OSError as erro:  # sem a prova nao ha volta sozinha, mas a troca valeu
+            anotar(f"nao anotei a prova: {erro}")
         shutil.rmtree(nova, ignore_errors=True)
         anotar(f"{instalada} -> {ficha['versao']} ({canal()}), {len(mudaram)} arquivo(s)")
         return ATUALIZADO
@@ -328,6 +470,9 @@ def atualizar() -> str:
             recusadas.write_text(str(ficha.get("commit")), encoding="utf-8")
         except Exception:
             pass
+        return NADA
+    except Adiada as motivo:
+        anotar(f"fica para a proxima abertura: {motivo}")
         return NADA
     except urllib.error.URLError as erro:
         anotar(f"sem resposta do GitHub: {erro}")

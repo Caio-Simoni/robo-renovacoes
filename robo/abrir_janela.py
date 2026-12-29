@@ -38,12 +38,16 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import threading
 import traceback
 from pathlib import Path
 
 PASTA = Path(__file__).resolve().parent
 
 MB_ICONERROR = 0x10
+
+# Janela de pe por este tempo depois de atualizar: a versao nova esta aprovada.
+SEGUNDOS_DE_PROVA = 8
 
 
 def avisar(titulo: str, texto: str) -> None:
@@ -77,6 +81,62 @@ def anotar(detalhe: str) -> Path | None:
     return None
 
 
+def carregar_atualizador():
+    """
+    O atualizador, ou None. Ele e um conforto, nao um requisito: faltando ou
+    quebrado, o robo abre do mesmo jeito, na versao que estiver aqui.
+    """
+    try:
+        import atualizador
+
+        return atualizador
+    except Exception:
+        return None
+
+
+def abrir(atualizador) -> int:
+    """Abre a janela. Se ela falhar logo apos uma atualizacao, volta a anterior."""
+    prova = atualizador is not None and atualizador.em_prova()
+    relogio = None
+    if prova:
+        relogio = threading.Timer(SEGUNDOS_DE_PROVA, atualizador.confirmar)
+        relogio.daemon = True
+        relogio.start()
+
+    codigo, falha = 1, None
+    try:
+        # A janela da Ana e a de sempre. A antiga fica de reserva: sem Edge, ou
+        # se a pagina nao conectar, a atendente nao fica sem trabalhar.
+        import janela
+
+        codigo = janela.main()
+        if codigo == janela.NAO_ABRIU:
+            import interface
+
+            interface.EM_PROVA = prova
+            codigo = interface.main() or 0
+    except SystemExit as saida:
+        codigo = saida.code if isinstance(saida.code, int) else int(bool(saida.code))
+    except BaseException as erro:
+        falha = erro
+    finally:
+        if relogio is not None:
+            relogio.cancel()
+
+    if codigo == 0 and falha is None:
+        if prova:
+            atualizador.confirmar()  # fechou a janela antes de o relogio bater
+        return 0
+    if prova and atualizador.em_prova():
+        motivo = f"{type(falha).__name__}: {falha}" if falha else f"saiu com {codigo}"
+        if atualizador.voltar(motivo):
+            atualizador.reabrir()
+            return 0
+    if falha is not None:
+        raise falha
+    return codigo
+
+
 def main() -> int:
     try:
         # A pasta do programa entra no caminho de busca: o pythonw pode ser
@@ -84,20 +144,17 @@ def main() -> int:
         sys.path.insert(0, str(PASTA))
         # Versao nova no GitHub? O atualizador nunca levanta erro: na duvida,
         # abre a que esta aqui. O --atualizado evita procurar duas vezes.
-        import atualizador
-
-        if "--atualizado" not in sys.argv:
-            situacao = atualizador.atualizar()
-            if situacao == atualizador.ATUALIZADO:
-                atualizador.reabrir()
-                return 0
-            if situacao == atualizador.SAIR:
-                return 0
-        atualizador.marcar_em_uso()
-
-        import interface
-
-        return interface.main()
+        atualizador = carregar_atualizador()
+        if atualizador is not None:
+            if "--atualizado" not in sys.argv:
+                situacao = atualizador.atualizar()
+                if situacao == atualizador.ATUALIZADO:
+                    atualizador.reabrir()
+                    return 0
+                if situacao == atualizador.SAIR:
+                    return 0
+            atualizador.marcar_em_uso()
+        return abrir(atualizador)
     except SystemExit as saida:
         # sys.exit() legitimo, de quem fechou a janela. Nao e falha.
         return int(saida.code or 0)

@@ -113,10 +113,10 @@ sem precisar clicar em nada:
 O bipe é a confirmação de que a tecla pegou — não dá para ler a tela nessa
 hora, porque o i-Manager está na frente.
 
-Na parada de emergência o robô LARGA TUDO como está, sem tentar limpar. O
-cliente interrompido é gravado como INTERROMPIDO e o robô avisa qual contrato
-conferir: pode ter ficado histórico ou OS pela metade. Esse contrato NÃO fica
-bloqueado no registro.csv, então ele volta na próxima rodada.
+Na parada de emergência o robô LARGA TUDO como está, sem tentar limpar. Se ainda
+não tinha gravado nada, o cliente fica como INTERROMPIDO e volta na próxima
+rodada. Se já tinha começado a gravar, fica como CONFERIR: o robô não mexe mais
+nele e diz o que falta terminar à mão.
 
 Se o Windows não aceitar as teclas (outro programa já as usa), o robô avisa na
 abertura da rodada. Nesse caso o único jeito de parar é fechar a janela preta.
@@ -174,7 +174,7 @@ Não esqueça de marcar SIM na coluna Aberto da planilha do mês.
 - Para interromper, use Ctrl+Alt+P ou Ctrl+Alt+X. Não mate o processo no meio
   de um cliente.
 
-Ritmo esperado: 20 a 25 segundos por cliente. Um lote de 250 leva umas 1h40.
+Ritmo esperado: cerca de 1 minuto por cliente. Um lote de 250 leva umas 4h30.
 
 ---
 
@@ -201,6 +201,7 @@ O ROBÔ PARA LOGO NO COMEÇO
     tela inteira do i-Manager.
 
 PAREI NO MEIO E QUERO RODAR DE NOVO
-    Pode rodar. O `registro.csv` garante que ninguém é aberto duas vezes — só
-    confira antes os contratos marcados como INTERROMPIDO ou ERRO, que podem
-    ter ficado pela metade.
+    Pode rodar, com a planilha "- CONTINUAR" que o robô deixou pronta ou com a
+    mesma. O `registro.csv` garante que ninguém é aberto duas vezes. Os marcados
+    como CONFERIR ficam de fora: termine à mão, ou libere depois de olhar no
+    i-Manager com `python registro.py liberar 12345 "motivo"`.

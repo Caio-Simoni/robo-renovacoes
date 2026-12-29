@@ -6,8 +6,10 @@ Pega a planilha original, cruza com o registro.csv e devolve uma copia com a
 coluna "Aberto" preenchida mais tres colunas novas, para conferencia:
 
     Protocolo       - o numero do historico criado
-    Status robo     - ABERTO / NAO ABERTO
-    Observacao      - CONFERIR quando houve intervencao manual no meio
+    Observacao      - CONFERIR quando pode ter ficado algo pela metade
+
+O que ja estava na planilha vale: linha marcada com SIM que o registro nao
+conhece (aberta a mao, ou em outro computador) continua SIM, com o protocolo.
 
 Uso:
     python resultado.py "planilha.xlsx"
@@ -16,52 +18,41 @@ Uso:
 from __future__ import annotations
 
 import argparse
-import csv
-import re
 import sys
 from pathlib import Path
 
+import config
 import planilha as pl
+import registro
 
-REGISTRO = Path(__file__).parent / "registro.csv"
-
-# Linhas do registro que indicam intervencao humana no meio do processo.
-MARCAS_DE_CORRECAO = ("a mao", "manualmente", "correcao", "conferido pelo")
+REGISTRO = registro.ARQUIVO
 
 
-def so_numeros(valor: str) -> str:
-    return "".join(c for c in str(valor) if c.isdigit()).lstrip("0")
+def abrir_original(origem: Path):
+    """O livro pronto para ser preenchido. CSV vira uma folha nova."""
+    if origem.suffix.lower() in (".xlsx", ".xlsm"):
+        return pl.abrir_livro(origem)
+
+    from openpyxl import Workbook
+
+    livro = Workbook()
+    for linha in pl.ler_linhas(origem):
+        livro.active.append(linha)
+    return livro
 
 
-def ler_registro() -> dict[str, dict]:
-    """Consolida o registro por contrato, guardando o desfecho final."""
-    if not REGISTRO.exists():
-        return {}
-
-    por_contrato: dict[str, dict] = {}
-    with open(REGISTRO, encoding="utf-8", newline="") as arquivo:
-        for linha in csv.DictReader(arquivo):
-            contrato = so_numeros(linha.get("contrato", ""))
-            if not contrato:
-                continue
-            dados = por_contrato.setdefault(
-                contrato, {"aberto": False, "protocolo": "", "correcao": False, "erros": 0}
-            )
-
-            resultado = (linha.get("resultado") or "").strip()
-            detalhe = (linha.get("detalhe") or "").strip()
-
-            if resultado == "ABERTO":
-                dados["aberto"] = True
-                achado = re.search(r"\b(2\d{13})\b", detalhe)
-                if achado:
-                    dados["protocolo"] = achado.group(1)
-                if any(m in detalhe.lower() for m in MARCAS_DE_CORRECAO):
-                    dados["correcao"] = True
-            elif resultado in ("ERRO", "NAO ENCONTRADO", "CONFERIR", "INTERROMPIDO"):
-                dados["erros"] += 1
-
-    return por_contrato
+def salvar(livro, destino: Path) -> Path:
+    """Salva; se a RESULTADO anterior estiver aberta em outro programa, usa outro nome."""
+    for numero in range(1, 21):
+        tentativa = destino if numero == 1 else destino.with_name(
+            f"{destino.stem} {numero}{destino.suffix}"
+        )
+        try:
+            livro.save(tentativa)
+            return tentativa
+        except PermissionError:
+            continue
+    raise PermissionError(destino)
 
 
 def main() -> int:
@@ -69,17 +60,20 @@ def main() -> int:
     parser.add_argument("planilha", help="a planilha original (.xlsx)")
     parser.add_argument("--saida", default=None, help="arquivo de saida")
     args = parser.parse_args()
-
-    from openpyxl import load_workbook
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     origem = Path(args.planilha)
     destino = Path(args.saida) if args.saida else origem.with_name(
         origem.stem + " - RESULTADO.xlsx"
     )
 
-    registro = ler_registro()
-
-    livro = load_workbook(origem)
+    try:
+        situacoes = registro.situacoes(REGISTRO)
+        livro = abrir_original(origem)
+    except (FileNotFoundError, ValueError, registro.RegistroIlegivel, registro.RegistroTravado) as erro:
+        print(f"ERRO: {erro}")
+        return 1
     aba = livro.active
 
     cabecalhos = [str(c.value or "").strip() for c in aba[1]]
@@ -108,31 +102,49 @@ def main() -> int:
 
     abertos = nao_abertos = conferir = 0
 
+    def celula(linha: int, coluna: int | None) -> str:
+        return "" if coluna is None else str(aba.cell(row=linha, column=coluna).value or "").strip()
+
     for linha in range(2, aba.max_row + 1):
-        contrato = so_numeros(aba.cell(row=linha, column=col_contrato).value or "")
+        contrato = registro.chave(aba.cell(row=linha, column=col_contrato).value)
         if not contrato:
             continue
 
-        dados = registro.get(contrato, {})
-        aberto = bool(dados.get("aberto"))
+        dados = situacoes.get(contrato)
+        ja_era_sim = pl.normalizar(celula(linha, col_aberto)) == pl.normalizar(config.ABERTO_JA_FEITO)
+        observacao = None  # None: nao mexe no que ja esta escrito
 
-        if aberto:
-            abertos += 1
-            observacao = ""
-            if dados.get("correcao"):
-                observacao = "CONFERIR - houve ajuste manual no meio"
-                conferir += 1
+        if dados and dados.estado == registro.ABERTO:
+            aberto = True
+            observacao = "CONFERIR: houve ajuste manual no meio" if dados.correcao else ""
+        elif dados and dados.estado:
+            aberto = ja_era_sim
+            observacao = "CONFERIR: a ordem de serviço pode já ter sido criada"
+        elif ja_era_sim:
+            aberto = True
         else:
-            nao_abertos += 1
-            observacao = "nao aberto - refazer" if dados else "nao foi processado"
+            aberto = False
+            if dados:
+                observacao = "não aberto, refazer"
+            elif not celula(linha, col_observacao):
+                observacao = "não foi processado"
 
-        if col_aberto:
+        abertos += aberto
+        nao_abertos += not aberto
+        conferir += bool(observacao and observacao.startswith("CONFERIR"))
+
+        if col_aberto and not ja_era_sim:
             aba.cell(row=linha, column=col_aberto, value="SIM" if aberto else "NAO")
+        if dados and dados.estado == registro.ABERTO and dados.protocolo:
+            aba.cell(row=linha, column=col_protocolo, value=dados.protocolo)
+        if observacao is not None:
+            aba.cell(row=linha, column=col_observacao, value=observacao)
 
-        aba.cell(row=linha, column=col_protocolo, value=dados.get("protocolo", ""))
-        aba.cell(row=linha, column=col_observacao, value=observacao)
-
-    livro.save(destino)
+    try:
+        destino = salvar(livro, destino)
+    except OSError as erro:
+        print(f"ERRO: nao consegui salvar {destino.name} nesta pasta ({type(erro).__name__}).")
+        return 1
 
     print(f"Planilha gerada: {destino}")
     print(f"  abertas .................. {abertos}")

@@ -18,25 +18,41 @@ Uso:
 from __future__ import annotations
 
 import argparse
-import csv
 import datetime as dt
+import json
+import os
 import sys
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import atualizador
 import config
+import continuacao
+import motivos
 import parada
 import planilha as pl
+import registro
 import ui
 
-REGISTRO = Path(__file__).parent / "registro.csv"
+try:
+    import atualizador
+except Exception:  # o robo nao depende dele para trabalhar
+    atualizador = None
+
+PASTA = Path(__file__).resolve().parent
+
+# O que a janela le para saber como a rodada vai e como acabou.
+ANDAMENTO = PASTA / "andamento.json"
+FIM = PASTA / "fim.json"
+
+# Contrato que nao aparece acontece. Cinco seguidos e a tela que esta errada
+# (filtro trocado, aviso por cima), e insistir so gasta a lista inteira.
+LIMITE_NAO_ENCONTRADOS = 5
 
 # O pedido de parada chega por tecla global (Ctrl+Alt+P / Ctrl+Alt+X) ou pelo
 # arquivo parar.txt, que e como o botao da interface avisa - ver parada.py.
 # O robo consulta ENTRE clientes, para nao deixar ninguem pela metade; so a
 # emergencia interrompe no meio.
-PEDIDO_DE_PARADA = parada.ARQUIVO
 
 
 def pediram_para_parar() -> bool:
@@ -50,6 +66,27 @@ DETALHADO = False
 # do contrario o robo seguiria em frente sem deixar rastro de que seguiu.
 INADIMPLENCIAS: list[str] = []
 
+# Vai no relatorio do Caio: em que ponto o robo estava quando parou.
+ULTIMO_PASSO = ""
+
+
+@dataclass
+class Atendimento:
+    """O cliente da vez e ate onde a gravacao dele chegou de verdade."""
+
+    item: pl.Renovacao | None = None
+    valendo: bool = False
+    # GRAVANDO ja esta no registro: daqui em diante toda falha vira CONFERIR.
+    gravando: bool = False
+    # "nao", "talvez" (cliquei e nao vi a prova) ou "sim" (vi a prova na tela).
+    os: str = motivos.NAO
+    historico: str = motivos.NAO
+    assumido: str = motivos.NAO
+    protocolo: str = ""
+
+
+ATUAL = Atendimento()
+
 
 def passo(mensagem: str) -> None:
     """
@@ -59,6 +96,8 @@ def passo(mensagem: str) -> None:
     chamada entre um passo e outro dentro do cliente, e onde da para largar a
     tela sem ter acabado de mandar meia digitacao.
     """
+    global ULTIMO_PASSO
+    ULTIMO_PASSO = mensagem
     parada.conferir()
     if DETALHADO:
         print(f"      . {mensagem}", flush=True)
@@ -68,28 +107,27 @@ def passo(mensagem: str) -> None:
 # Registro do que ja foi feito (permite retomar de onde parou)
 # ---------------------------------------------------------------------------
 
-def ja_feitos() -> set[str]:
-    """Contratos que o robo ja abriu, lidos do registro."""
-    if not REGISTRO.exists():
-        return set()
-    feitos = set()
-    with open(REGISTRO, encoding="utf-8", newline="") as arquivo:
-        for linha in csv.DictReader(arquivo):
-            if linha.get("resultado") == "ABERTO":
-                feitos.add(str(linha.get("contrato", "")).strip())
-    return feitos
+def anotar(item: pl.Renovacao, valendo: bool, resultado: str, detalhe: str = "") -> None:
+    """Escreve no registro.csv o que houve com um cliente."""
+    if not valendo and resultado in (registro.GRAVANDO, registro.CONFERIR, registro.ABERTO, "ABRIRIA"):
+        return  # ensaio nao abre nada: nao bloqueia ninguem nem enche o registro
+    registro.registrar(item.contrato, item.nome, resultado, detalhe)
 
 
-def registrar(contrato: str, nome: str, resultado: str, detalhe: str = "") -> None:
-    """Anota o desfecho de um cliente. Uma linha por cliente, sempre."""
-    novo = not REGISTRO.exists()
-    with open(REGISTRO, "a", encoding="utf-8", newline="") as arquivo:
-        escritor = csv.writer(arquivo)
-        if novo:
-            escritor.writerow(["quando", "contrato", "nome", "resultado", "detalhe"])
-        escritor.writerow(
-            [dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S"), contrato, nome, resultado, detalhe]
-        )
+def antes_de_gravar() -> None:
+    """
+    Anota GRAVANDO antes do primeiro clique que cria algo no i-Manager.
+
+    E a trava contra abrir em dobro. Se o robo morrer, a luz cair ou a tela
+    travar logo depois do clique, o registro ja diz que aquele contrato PODE
+    ter ordem de servico, e ninguem abre de novo sem olhar. Se nem isto der
+    para anotar, o erro sobe e o clique nao acontece.
+    """
+    if not ATUAL.valendo:
+        raise ui.ErroDeTela("Isto e um ensaio e eu ia gravar. Parei antes.")
+    if not ATUAL.gravando:
+        anotar(ATUAL.item, ATUAL.valendo, registro.GRAVANDO)
+        ATUAL.gravando = True
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +208,7 @@ def conferir_cliente_certo(lista_historicos, contrato: str) -> None:
         return "".join(c for c in valor.split("-")[0] if c.isdigit()).lstrip("0")
 
     na_tela = so_digitos(campos.get(config.HISTORICO_LISTA["contrato_atual"], ""))
-    esperado = so_digitos(contrato)
+    esperado = registro.chave(contrato)
 
     if not na_tela:
         raise ui.ClienteNaoConfere(
@@ -249,11 +287,6 @@ def preencher_historico(item: pl.Renovacao) -> object:
     return formulario
 
 
-def so_numeros(valor: str) -> str:
-    """Digitos de um valor, sem formatacao nem zeros a esquerda."""
-    return "".join(c for c in valor if c.isdigit()).lstrip("0")
-
-
 def escolher_contrato_e_abrir_os(item: pl.Renovacao, posicoes: int = 8) -> None:
     """
     Escolhe o contrato certo no dropdown e deixa a OS aberta e conferida.
@@ -269,7 +302,7 @@ def escolher_contrato_e_abrir_os(item: pl.Renovacao, posicoes: int = 8) -> None:
     """
     formulario = ui.tela("historico_form")
     campos = config.ORDEM_SERVICO_INCLUSAO
-    esperado = so_numeros(item.contrato)
+    esperado = registro.chave(item.contrato)
     vistos: list[str] = []
 
     for posicao in range(0, posicoes + 1):
@@ -287,7 +320,7 @@ def escolher_contrato_e_abrir_os(item: pl.Renovacao, posicoes: int = 8) -> None:
         inclusao = ui.tela("os_inclusao")
 
         na_os = ui.ler(inclusao, campos["contrato_codigo"])
-        if so_numeros(na_os) == esperado:
+        if registro.chave(na_os) == esperado:
             passo(f"contrato conferido na OS: {na_os}")
             return
 
@@ -355,6 +388,9 @@ def preencher_ordem_servico(item: pl.Renovacao) -> None:
         passo(f"{rotulo} conferido: {na_tela}")
 
     passo("gravando a Ordem de Servico")
+    janela_da_os = ui.alca_de(inclusao)
+    antes_de_gravar()
+    ATUAL.os = motivos.TALVEZ
     ui.clicar(inclusao, campos["btn_gravar"])
     time.sleep(1.2)
 
@@ -362,6 +398,11 @@ def preencher_ordem_servico(item: pl.Renovacao) -> None:
     # cima, o clique no Gravar do formulario de historico nao tem efeito - e
     # a rodada termina com a OS criada e o historico por gravar.
     if ui.telas("os_lista"):
+        # O formulario acabou e a lista voltou: a ordem de servico existe. So
+        # serve para dizer a atendente o que falta, se algo parar daqui em
+        # diante; nao muda o caminho do robo.
+        if ui.fechou(janela_da_os):
+            ATUAL.os = motivos.SIM
         passo("fechando a lista de OS")
         ui.clicar(ui.tela("os_lista"), config.ORDEM_SERVICO_LISTA["btn_fechar"])
         time.sleep(1.0)
@@ -490,6 +531,7 @@ def gravar_historico(formulario, protocolo: str, tentativas: int = 3) -> None:
         passo(f"gravando o historico (tentativa {tentativa})")
         ui.garantir_foco(formulario)
         time.sleep(0.3)
+        ATUAL.historico = motivos.TALVEZ
 
         try:
             if tentativa == 1:
@@ -534,6 +576,7 @@ def gravar_e_assumir() -> str:
         protocolo = ui.ler(formulario, config.HISTORICO["protocolo"])
     except ui.ErroDeTela:
         pass
+    ATUAL.protocolo = protocolo
 
     gravar_historico(formulario, protocolo)
 
@@ -543,8 +586,11 @@ def gravar_e_assumir() -> str:
 
         # Selecionar A LINHA CERTA - a do historico que acabamos de criar.
         selecionar_historico(lista, protocolo)
+        if registro.chave(protocolo):
+            ATUAL.historico = motivos.SIM  # esta na lista, com o nosso protocolo
 
         passo("assumindo o historico")
+        ATUAL.assumido = motivos.TALVEZ
         ui.clicar(lista, config.HISTORICO_LISTA["btn_assumir"])
         time.sleep(1.2)
         avisos = tratar_dialogos()
@@ -582,63 +628,73 @@ def gravar_e_assumir() -> str:
     return protocolo
 
 
-def fechar_historicos() -> None:
+def fechar_historicos() -> list[str]:
     """
-    Deixa a tela limpa para o proximo cliente.
+    Deixa a tela limpa para o proximo cliente. Devolve o que NAO conseguiu.
 
     Fecha tambem a OS e o formulario de historico se tiverem sobrado abertos -
     e o caso quando o contrato nao foi encontrado no dropdown, em que o
     formulario ja esta preenchido mas nao deve ser gravado.
     """
-    tratar_dialogos()
+    sobrou: list[str] = []
 
-    if ui.telas("os_inclusao"):
+    def tentar(nome: str, acao) -> None:
         try:
-            ui.clicar(ui.tela("os_inclusao"), config.ORDEM_SERVICO_INCLUSAO["btn_cancelar"])
-            time.sleep(0.8)
-            tratar_dialogos()
-        except ui.ErroDeTela:
-            pass
-
-    if ui.telas("os_lista"):
-        try:
-            ui.clicar(ui.tela("os_lista"), config.ORDEM_SERVICO_LISTA["btn_fechar"])
-            time.sleep(0.8)
-        except ui.ErroDeTela:
-            pass
-
-    if ui.telas("historico_form"):
-        formulario = ui.tela("historico_form")
-        try:
-            ui.clicar(formulario, config.HISTORICO["btn_cancelar"])
-            time.sleep(0.8)
-            tratar_dialogos()
-
-            # O i-Manager RECUSA cancelar um historico de onde ja se abriu uma
-            # ordem de servico. Nesse caso cancelar e o oposto do que se quer:
-            # a OS existe, entao o historico tem de existir tambem. Gravamos.
-            negado = [
-                t for _, t in ui.dialogos_abertos()
-                if "NEGADO" in ui.normalizar(t)
-            ]
-            if negado:
-                passo("cancelamento recusado (ja ha OS) - vou gravar o historico")
-                ui.dar_ok(espera=3)
-                time.sleep(0.5)
-                if ui.telas("historico_form"):
-                    protocolo = ui.ler(formulario, config.HISTORICO["protocolo"])
-                    gravar_historico(formulario, protocolo)
+            acao()
         except ui.ErroDeTela as erro:
-            passo(f"nao consegui fechar o formulario: {erro}")
+            passo(f"nao consegui fechar {nome}: {erro}")
+            # Falhar porque a tela ja tinha se fechado sozinha nao e problema.
+            if ui.telas(nome):
+                sobrou.append(f"{nome}: {erro}")
 
-    lista = ui.tela("historico_lista", espera=2, obrigatoria=False)
-    if lista is not None:
-        try:
+    def cancelar_os() -> None:
+        ui.clicar(ui.tela("os_inclusao"), config.ORDEM_SERVICO_INCLUSAO["btn_cancelar"])
+        time.sleep(0.8)
+        tratar_dialogos()
+
+    def fechar_lista_de_os() -> None:
+        ui.clicar(ui.tela("os_lista"), config.ORDEM_SERVICO_LISTA["btn_fechar"])
+        time.sleep(0.8)
+
+    def cancelar_historico() -> None:
+        formulario = ui.tela("historico_form")
+        ui.clicar(formulario, config.HISTORICO["btn_cancelar"])
+        time.sleep(0.8)
+        tratar_dialogos()
+
+        # O i-Manager RECUSA cancelar um historico de onde ja se abriu uma
+        # ordem de servico. Nesse caso cancelar e o oposto do que se quer:
+        # a OS existe, entao o historico tem de existir tambem. Gravamos.
+        negado = [t for _, t in ui.dialogos_abertos() if "NEGADO" in ui.normalizar(t)]
+        if negado:
+            passo("cancelamento recusado (ja ha OS) - vou gravar o historico")
+            # E a prova de que existe ordem de servico: o contrato bloqueia
+            # aqui, senao a segunda tentativa abriria tudo de novo.
+            antes_de_gravar()
+            ATUAL.os = motivos.SIM
+            ui.dar_ok(espera=3)
+            time.sleep(0.5)
+            if ui.telas("historico_form"):
+                protocolo = ui.ler(formulario, config.HISTORICO["protocolo"])
+                ATUAL.protocolo = protocolo
+                gravar_historico(formulario, protocolo)
+
+    def fechar_lista() -> None:
+        lista = ui.tela("historico_lista", espera=2, obrigatoria=False)
+        if lista is not None:
             ui.clicar(lista, config.HISTORICO_LISTA["btn_fechar"])
             time.sleep(0.5)
             tratar_dialogos()
-        except ui.ErroDeTela:
-            pass
+
+    tratar_dialogos()
+    if ui.telas("os_inclusao"):
+        tentar("os_inclusao", cancelar_os)
+    if ui.telas("os_lista"):
+        tentar("os_lista", fechar_lista_de_os)
+    if ui.telas("historico_form"):
+        tentar("historico_form", cancelar_historico)
+    tentar("historico_lista", fechar_lista)
+    return sobrou
 
 
 # ---------------------------------------------------------------------------
@@ -646,8 +702,12 @@ def fechar_historicos() -> None:
 # ---------------------------------------------------------------------------
 
 def processar(item: pl.Renovacao, valendo: bool) -> tuple[str, str]:
-    """Faz um cliente. Devolve (resultado, detalhe)."""
-    INADIMPLENCIAS.clear()
+    """
+    Faz um cliente. Devolve (resultado, detalhe).
+
+    Nao limpa a tela no fim: quem chama anota o desfecho no registro ANTES, e
+    so entao limpa. Uma limpeza que falha nao pode apagar um ABERTO.
+    """
 
     # Caixa esquecida do cliente anterior desabilita a janela e faz este
     # falhar de um jeito que nao tem nada a ver com a causa. Se sobrar alguma
@@ -656,17 +716,19 @@ def processar(item: pl.Renovacao, valendo: bool) -> tuple[str, str]:
     tratar_dialogos()
     ui.exigir_tela_livre()
 
+    inicio = time.time()
     buscar_contrato(item.contrato)
+    ui.cronometrar("buscar_contrato", inicio)
+    inicio = time.time()
     lista = abrir_historicos()
+    ui.cronometrar("abrir_historicos", inicio)
     conferir_cliente_certo(lista, item.contrato)
 
     bloqueio = tem_historico_que_bloqueia(lista)
     if bloqueio:
-        fechar_historicos()
         return "PULADO", f"ja tem historico de {bloqueio}"
 
     if not valendo:
-        fechar_historicos()
         return "ABRIRIA", "ensaio - nada foi gravado"
 
     # Ate abrir a OS, NADA foi escrito no sistema - da para limpar e tentar de
@@ -678,8 +740,12 @@ def processar(item: pl.Renovacao, valendo: bool) -> tuple[str, str]:
     # de serviço"). Por isso a repeticao para exatamente aqui.
     for tentativa in (1, 2):
         try:
+            inicio = time.time()
             preencher_historico(item)
+            ui.cronometrar("preencher_historico", inicio)
+            inicio = time.time()
             escolher_contrato_e_abrir_os(item)
+            ui.cronometrar("escolher_contrato_e_abrir_os", inicio)
             break
         except (ui.ClienteNaoConfere, ui.SemTela):
             raise
@@ -688,21 +754,410 @@ def processar(item: pl.Renovacao, valendo: bool) -> tuple[str, str]:
                 raise
             passo(f"falhou antes de gravar ({erro}); limpando e tentando de novo")
             fechar_historicos()
+            if ATUAL.gravando:
+                raise ui.ErroDeTela(
+                    "O i-Manager recusou cancelar o historico, porque ja ha uma "
+                    "ordem de servico aberta a partir dele."
+                ) from erro
             tratar_dialogos()
             buscar_contrato(item.contrato)
             abrir_historicos()
 
+    inicio = time.time()
     preencher_ordem_servico(item)
+    ui.cronometrar("preencher_ordem_servico", inicio)
+    inicio = time.time()
     protocolo = gravar_e_assumir()
-    fechar_historicos()
+    ui.cronometrar("gravar_e_assumir", inicio)
     return "ABERTO", f"protocolo {protocolo}" if protocolo else ""
+
+
+# Falhas de limpeza que ja tem explicacao melhor do que "a tela nao fechou".
+_LIMPEZA_COM_CAUSA = ("acesso_remoto_caiu", "botao_fora_da_tela", "sem_foco", "aviso_na_tela")
+
+
+def atender(item: pl.Renovacao, valendo: bool, rodada: "Rodada"):
+    """
+    Processa um cliente, anota no registro e limpa a tela, nesta ordem.
+
+    Devolve (resultado, detalhe, parar). `parar` e None para seguir o lote, ou
+    (codigo do motivo, texto tecnico). Nenhuma excecao sai daqui.
+    """
+    global ATUAL
+    ATUAL = Atendimento(item=item, valendo=valendo)
+    INADIMPLENCIAS.clear()
+    parar = None
+
+    def guardar() -> None:
+        nonlocal parar
+        try:
+            anotar(item, valendo, resultado, detalhe)
+        except (registro.RegistroTravado, registro.RegistroIlegivel) as erro:
+            # O GRAVANDO ja esta no disco e segura o contrato. O desfecho fica
+            # guardado para uma ultima tentativa quando a rodada encerrar.
+            rodada.por_anotar.append((item, resultado, detalhe))
+            parar = parar or (motivos.descobrir(str(erro)), str(erro))
+
+    def virar_conferir(texto: str) -> None:
+        nonlocal resultado, detalhe
+        resultado = registro.CONFERIR
+        partes = [texto, f"protocolo {ATUAL.protocolo}" if ATUAL.protocolo else "", ate_onde_foi()]
+        detalhe = "; ".join(p for p in partes if p)
+
+    try:
+        resultado, detalhe = processar(item, valendo)
+    except (parada.ParadaDeEmergencia, KeyboardInterrupt) as erro:
+        # Nao tenta limpar a tela: o operador pediu para largar, e insistir
+        # e justamente o que ele quis impedir. A proxima rodada fecha o que
+        # tiver ficado aberto.
+        resultado, detalhe = "INTERROMPIDO", str(erro) or "Ctrl+C"
+        parar = ("parada_agora", "")
+    except ui.ClienteNaoConfere as erro:
+        # Nada foi escrito: da para pular so este e seguir o lote.
+        resultado, detalhe = "NAO ENCONTRADO", str(erro)
+    except (ui.ErroDeTela, registro.RegistroTravado, registro.RegistroIlegivel) as erro:
+        resultado, detalhe = "ERRO", str(erro)
+    except Exception as erro:  # nada pode derrubar o lote sem anotar
+        resultado, detalhe = "ERRO", f"{type(erro).__name__}: {erro}"
+
+    tecnico = detalhe
+    if ATUAL.gravando and resultado != registro.ABERTO:
+        virar_conferir(detalhe)
+    if resultado in ("ERRO", registro.CONFERIR):
+        parar = parar or (motivos.descobrir(tecnico), tecnico)
+    if INADIMPLENCIAS:
+        detalhe = (detalhe + "; " if detalhe else "") + "cliente em debito"
+
+    guardar()
+
+    if resultado in (registro.ABERTO, "PULADO", "ABRIRIA", "NAO ENCONTRADO"):
+        inicio = time.time()
+        falha = ""
+        try:
+            falha = "; ".join(fechar_historicos())
+        except (parada.ParadaDeEmergencia, KeyboardInterrupt):
+            parar = ("parada_agora", "")
+        except Exception as erro:
+            falha = str(erro) or type(erro).__name__
+        ui.cronometrar("fechar_historicos", inicio)
+        if falha:
+            causa = motivos.descobrir(falha)
+            parar = parar or (causa if causa in _LIMPEZA_COM_CAUSA else "limpeza_falhou", falha)
+        if ATUAL.gravando and resultado != registro.ABERTO:
+            # A limpeza descobriu que ja existia ordem de servico.
+            texto = "o i-Manager recusou cancelar o historico, ja ha ordem de servico"
+            virar_conferir(texto)
+            parar = parar or (motivos.descobrir(texto), texto)
+            guardar()
+
+    return resultado, detalhe, parar
+
+
+def ate_onde_foi() -> str:
+    return motivos.ate_onde_foi(ATUAL.os, ATUAL.historico, ATUAL.assumido)
+
+
+# ---------------------------------------------------------------------------
+# A rodada
+# ---------------------------------------------------------------------------
+
+def gravar_json(caminho: Path, dados: dict) -> None:
+    """
+    Troca o arquivo de uma vez: quem le ve o antigo ou o novo, nunca meio.
+
+    Falhar aqui nao pode parar o robo - e so o recado para a janela.
+    """
+    provisorio = caminho.with_name(caminho.name + ".tmp")
+    try:
+        with open(provisorio, "w", encoding="utf-8") as saida:
+            json.dump(dados, saida, ensure_ascii=False, indent=1)
+            saida.flush()
+            os.fsync(saida.fileno())
+        for tentativa in range(20):
+            try:
+                os.replace(provisorio, caminho)
+                return
+            except PermissionError:  # a janela esta lendo neste instante
+                time.sleep(0.05)
+    except OSError:
+        pass
+
+
+@dataclass
+class Rodada:
+    """Tudo que se sabe da rodada, para o andamento.json e o fim.json."""
+
+    valendo: bool = False
+    planilha: str = ""
+    atendente: str = ""
+    todos: list[pl.Renovacao] = field(default_factory=list)  # quem ainda falta na planilha
+    fila: list[pl.Renovacao] = field(default_factory=list)  # quem entra nesta rodada
+    nomes: list[str] = field(default_factory=list)
+    repetidos: int = 0
+    para_conferir: list[str] = field(default_factory=list)  # de rodadas anteriores
+    posicao: int = 0
+    contrato: str = ""
+    desfechos: dict[str, str] = field(default_factory=dict)
+    a_mao: list[dict] = field(default_factory=list)
+    por_anotar: list[tuple] = field(default_factory=list)
+
+    def contar(self, resultado: str) -> int:
+        return sum(1 for r in self.desfechos.values() if r == resultado)
+
+    def _comum(self) -> dict:
+        return {
+            "versao": config.VERSAO,
+            "quando": dt.datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "ensaio": not self.valendo,
+            "atendente": self.atendente,
+            "contrato": self.contrato,
+            "posicao": self.posicao,
+            "abertos": self.contar(registro.ABERTO),
+        }
+
+    def andar(self, rodando: bool = True) -> None:
+        """Atualiza o andamento.json. Sem nome de cliente."""
+        gravar_json(ANDAMENTO, {
+            **self._comum(),
+            "rodando": rodando,
+            "pid": os.getpid(),
+            "total": len(self.fila),
+            "contagem": {r: self.contar(r) for r in sorted(set(self.desfechos.values()))},
+            "ultimos": [
+                {"contrato": c, "resultado": r} for c, r in list(self.desfechos.items())[-10:]
+            ],
+        })
+
+    def concluir_cliente(self, item: pl.Renovacao, resultado: str) -> None:
+        self.desfechos[item.contrato] = resultado
+        if resultado == registro.CONFERIR:
+            self.a_mao.append({
+                "contrato": item.contrato,
+                "protocolo": ATUAL.protocolo,
+                "ate_onde_foi": ate_onde_foi(),
+            })
+        self.andar()
+
+    def _ainda_faltam(self) -> list[pl.Renovacao]:
+        """
+        Quem vai para a planilha de continuacao.
+
+        Entram os que o robo nem viu e os que falharam ANTES da gravacao. Quem
+        pode ter ficado pela metade nunca entra: vai para finalizar_a_mao. Os
+        nao encontrados vao para o fim, senao a proxima rodada comecaria por
+        eles e pararia de novo no mesmo lugar.
+        """
+        voltam = [i for i in self.todos
+                  if self.desfechos.get(i.contrato) in (None, "ERRO", "INTERROMPIDO")]
+        return voltam + [i for i in self.todos if self.desfechos.get(i.contrato) == "NAO ENCONTRADO"]
+
+    def encerrar(self, codigo: str, tecnico: str = "") -> int:
+        """Escreve o fim.json, diz o desfecho e devolve o codigo de saida."""
+        for item, resultado, detalhe in self.por_anotar:
+            try:
+                anotar(item, self.valendo, resultado, detalhe)
+            except Exception:
+                tecnico += f" | FICOU SEM ANOTAR: contrato {item.contrato} {resultado} {detalhe}"
+
+        causa = codigo
+        if self.a_mao and motivos.MOTIVOS.get(codigo, ("", "", "", True))[3]:
+            codigo = "finalizar_a_mao"
+        abertos = self.contar(registro.ABERTO if self.valendo else "ABRIRIA")
+        da_vez = self.a_mao[-1] if self.a_mao else {"contrato": self.contrato, "ate_onde_foi": ""}
+        fim = motivos.montar(
+            codigo,
+            placar=motivos.placar(abertos, len(self.fila), self.contar("NAO ENCONTRADO"), not self.valendo),
+            contrato=da_vez["contrato"], ate_onde_foi=da_vez["ate_onde_foi"],
+        )
+        extras = []
+        if self.a_mao and codigo != "finalizar_a_mao":
+            extras.append(f"Você precisa terminar à mão o contrato {da_vez['contrato']}. {da_vez['ate_onde_foi']}")
+        if self.para_conferir and codigo == "nada_a_fazer":
+            extras.append("Estes contratos pararam no meio em outra rodada e esperam conferência: "
+                          + ", ".join(self.para_conferir) + ".")
+
+        # So ha o que continuar se a rodada chegou a comecar. Antes disso, a
+        # planilha de continuacao seria uma copia da mesma.
+        nova = None
+        faltam = self._ainda_faltam()
+        if self.valendo and self.posicao and faltam and codigo != "concluido":
+            try:
+                arquivo, quantos = continuacao.gerar(self.planilha, faltam)
+                nova = {"arquivo": str(arquivo), "quantos": quantos}
+                extras.append(f'A planilha para continuar já está pronta: "{arquivo.name}", '
+                              f"com {quantos} cliente{'s' if quantos > 1 else ''}.")
+            except Exception as erro:
+                tecnico += f" | continuacao: {erro}"
+                extras.append("Não consegui montar a planilha de continuação. Use a mesma planilha: "
+                              "quem já foi aberto fica de fora.")
+        fim["o_que_fazer"] = " ".join([fim["o_que_fazer"], *extras])
+
+        dados = {
+            **self._comum(), **fim,
+            "causa": causa,
+            "pedidos": len(self.fila),
+            "faltam": sum(1 for i in self.fila
+                          if self.desfechos.get(i.contrato) in (None, "ERRO", "INTERROMPIDO")),
+            "faltam_na_planilha": len(faltam),
+            "nao_encontrados": [c for c, r in self.desfechos.items() if r == "NAO ENCONTRADO"],
+            "repetidos": self.repetidos,
+            "para_conferir": self.para_conferir,
+            "continuacao": nova,
+            "finalizar_a_mao": self.a_mao,
+        }
+        dados["relatorio"] = motivos.sem_dados_de_cliente(
+            f"Robô das renovações v{config.VERSAO}, {dados['quando']}, "
+            f"computador {os.environ.get('COMPUTERNAME', '?')}\n"
+            f"Motivo: {codigo} (causa: {causa})\n"
+            f"Contrato: {self.contrato or 'nenhum'}, posição {self.posicao} de {len(self.fila)}, "
+            f"{dados['abertos']} abertos\n"
+            f"Último passo: {ULTIMO_PASSO or 'nenhum'}\n"
+            f"Técnico: {tecnico.strip(' |') or 'nada'}",
+            self.nomes,
+        )
+        self.andar(rodando=False)
+        gravar_json(FIM, dados)
+
+        print("\n" + "=" * 70)
+        print(fim["mensagem"])
+        print(fim["o_que_fazer"])
+        if fim["problema"] and tecnico:
+            print(f"\n(detalhe técnico: {tecnico.strip(' |')})")
+        print("=" * 70)
+        if codigo == "cancelado":
+            return 1
+        return 1 if fim["problema"] else 0
 
 
 # ---------------------------------------------------------------------------
 # Principal
 # ---------------------------------------------------------------------------
 
-def main() -> int:
+class _SaidaSegura:
+    """
+    Um print que nunca derruba o robo.
+
+    Se a janela que mostrava a saida fechar, escrever levanta erro - e isso ja
+    aconteceu entre abrir um cliente e anotar que ele foi aberto.
+    """
+
+    def __init__(self, saida) -> None:
+        self._saida = saida
+
+    def write(self, texto: str) -> int:
+        try:
+            return self._saida.write(texto)
+        except (OSError, ValueError, AttributeError):
+            return len(texto)
+
+    def flush(self) -> None:
+        try:
+            self._saida.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __getattr__(self, nome):
+        return getattr(self._saida, nome)
+
+
+def proteger_saida() -> None:
+    for nome in ("stdout", "stderr"):
+        saida = getattr(sys, nome)
+        if isinstance(saida, _SaidaSegura):
+            continue
+        if hasattr(saida, "reconfigure"):
+            # Sem isto a saida vai na tabela do Windows, e um nome com letra
+            # fora dela derrubava o lote no print.
+            saida.reconfigure(encoding="utf-8", errors="replace")
+        setattr(sys, nome, _SaidaSegura(saida))
+
+
+def montar_fila(elegiveis: list[pl.Renovacao], situacoes: dict, rodada: Rodada) -> None:
+    """Tira da lista quem o registro bloqueia e quem se repete na planilha."""
+    ja_abertos = 0
+    vistos: set[str] = set()
+    for item in elegiveis:
+        chave = registro.chave(item.contrato)
+        if not chave:
+            print(f"Linha {item.linha} pulada: o contrato não tem número.")
+            continue
+        # Daqui em diante o contrato e so digito: e o que se digita na busca e
+        # o que se compara com a tela.
+        item.contrato = chave
+        if chave in vistos:
+            rodada.repetidos += 1
+            continue
+        vistos.add(chave)
+        estado = situacoes[chave].estado if chave in situacoes else ""
+        if estado == registro.ABERTO:
+            ja_abertos += 1
+        elif estado:
+            rodada.para_conferir.append(chave)
+        else:
+            rodada.todos.append(item)
+
+    if ja_abertos:
+        print(f"Retomando: {ja_abertos} já constam como abertos no registro.csv.")
+    if rodada.para_conferir:
+        print(f"De fora, porque pararam no meio em outra rodada: {', '.join(rodada.para_conferir)}.")
+        print("Confira no i-Manager. A ordem de serviço pode já existir.")
+    if rodada.repetidos:
+        n = rodada.repetidos
+        print(f"{n} linha{'s' if n > 1 else ''} com contrato repetido na planilha: cada contrato entra uma vez só.")
+
+
+def preparar_ambiente() -> None:
+    """Confere o i-Manager ANTES de tocar em qualquer cliente."""
+    ui.exigir_sessao_unica()
+    ui.dispensar_erro_nettalk()
+
+    # Caixa de dialogo aberta trava a janela inteira e faz tudo falhar de
+    # um jeito confuso (campo que nao aceita texto, botao que nao clica).
+    # Se sobrou uma pergunta de cancelamento de uma rodada anterior, ela e
+    # respondida; qualquer outra pergunta e assunto do operador.
+    # Podem estar empilhadas: cada Cancelar de uma rodada anterior deixou
+    # a sua. Responde ate esvaziar.
+    for _ in range(10):
+        pendentes = ui.dialogos_abertos()
+        if not pendentes:
+            break
+        _, texto = pendentes[0]
+        if "cancelar" not in ui.normalizar(texto).lower():
+            break  # pergunta que nao e nossa: exigir_tela_livre reclama
+        print(f"Respondendo caixa pendente: {texto[:70]}")
+        if ui.responder_pergunta(resposta_sim=True, espera=2) is None:
+            break
+        time.sleep(0.4)
+    ui.exigir_tela_livre()
+
+    # Uma rodada que parou no meio deixa telas abertas, e elas atrapalham a
+    # proxima. Fechamos so as que o proprio robo abre. O formulario de
+    # historico vai no Cancelar: se sobrou aberto e porque nao chegou a ser
+    # gravado, entao nao ha nada a perder.
+    for nome, botao in (
+        ("historico_form", config.HISTORICO["btn_cancelar"]),
+        ("historico_lista", config.HISTORICO_LISTA["btn_fechar"]),
+    ):
+        for _ in range(3):
+            abertas = ui.telas(nome)
+            if not abertas:
+                break
+            print(f"Fechando uma tela de {nome} que ficou aberta.")
+            try:
+                ui.clicar(abertas[0], botao)
+                time.sleep(1.0)
+                # O Cancelar do formulario pergunta "tem certeza?" - Sim.
+                ui.responder_pergunta(resposta_sim=True, espera=2)
+                time.sleep(0.5)
+            except ui.ErroDeTela:
+                break
+
+    ui.exigir_tela_livre()
+    conferir_filtro(ui.tela("atendimento"))
+    print("\nAmbiente conferido: uma sessao, filtro por Contrato.")
+
+
+def ler_argumentos() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Abre as renovacoes no i-Manager.")
     parser.add_argument("planilha", help="caminho do .xlsx ou .csv")
     parser.add_argument("--valendo", action="store_true", help="grava de verdade (padrao e ensaio)")
@@ -724,43 +1179,77 @@ def main() -> int:
         help='mes da previsao de renovacao, ex.: "AGOSTO 2026". '
         "Necessario quando a planilha nao traz a data de fim do aditivo.",
     )
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main() -> int:
+    proteger_saida()
+    args = ler_argumentos()
 
     global DETALHADO
     DETALHADO = args.detalhado
-
     if args.atendente:
         config.RESPONSAVEL = args.atendente.strip()
     if args.mes:
         config.MES_PREVISAO = args.mes.strip().upper()
 
-    # Enquanto a rodada viver, ninguem troca os arquivos do programa.
-    atualizador.marcar_em_uso()
+    # Um robo por vez. Este sai sem tocar em fim.json, andamento.json nem
+    # parar.txt: os tres sao da rodada que esta andando.
+    if not registro.ocupar():
+        aviso = motivos.montar("ja_rodando")
+        print(aviso["mensagem"], aviso["o_que_fazer"])
+        return 3
 
-    # Uma parada pedida na rodada anterior nao pode valer para esta.
+    # Enquanto a rodada viver, ninguem troca os arquivos do programa.
+    if atualizador is not None:
+        atualizador.marcar_em_uso()
+
+    rodada = Rodada(valendo=args.valendo, planilha=args.planilha, atendente=config.RESPONSAVEL or "")
+    try:
+        FIM.unlink(missing_ok=True)  # o desfecho anterior nao pode passar por este
+    except OSError:
+        pass
+    rodada.andar()
+
+    try:
+        return rodar(args, rodada)
+    except (parada.ParadaDeEmergencia, KeyboardInterrupt):
+        return rodada.encerrar("parada_agora")
+    except ui.ErroDeTela as erro:
+        return rodada.encerrar(motivos.descobrir(str(erro)), str(erro))
+    except (registro.RegistroTravado, registro.RegistroIlegivel) as erro:
+        return rodada.encerrar(motivos.descobrir(str(erro)), str(erro))
+    except Exception as erro:
+        return rodada.encerrar("erro_inesperado", f"{type(erro).__name__}: {erro}")
+
+
+def rodar(args: argparse.Namespace, rodada: Rodada) -> int:
+    # Uma parada pedida na rodada anterior nao pode valer para esta. As teclas
+    # ligam ja aqui, antes de conferir a tela: daqui em diante sempre ha como
+    # interromper.
     parada.limpar()
+    teclas = parada.iniciar()
 
     try:
         renovacoes, _, _ = pl.carregar(args.planilha)
-    except (FileNotFoundError, ValueError) as erro:
-        print(f"ERRO na planilha: {erro}")
-        return 1
+    except (OSError, ValueError) as erro:
+        codigo = motivos.descobrir(str(erro))
+        return rodada.encerrar(
+            codigo if codigo.startswith("planilha") else "planilha_formato", str(erro))
 
-    processar_lista, pulados = pl.filtrar(renovacoes)
+    rodada.nomes = [i.nome for i in renovacoes]
+    elegiveis, pulados = pl.filtrar(renovacoes)
+    escritos = [i.responsavel.strip() for i in elegiveis if i.responsavel.strip()]
+    if escritos:  # do jeito que ela escreve na planilha
+        rodada.atendente = max(set(escritos), key=escritos.count)
 
-    feitos = ja_feitos()
-    if feitos:
-        antes = len(processar_lista)
-        processar_lista = [i for i in processar_lista if i.contrato not in feitos]
-        if antes != len(processar_lista):
-            print(f"Retomando: {antes - len(processar_lista)} ja constam no registro.csv.\n")
-
-    fila = processar_lista[: args.limite]
+    montar_fila(elegiveis, registro.situacoes(), rodada)
+    rodada.fila = fila = rodada.todos[: max(0, args.limite)]
 
     modo = "VALENDO - vai gravar no sistema" if args.valendo else "ENSAIO - nao grava nada"
     print("=" * 70)
     print(f"MODO: {modo}")
-    print(f"Na planilha: {len(renovacoes)} | elegiveis: {len(processar_lista)} | "
+    print(f"Na planilha: {len(renovacoes)} | elegiveis: {len(rodada.todos)} | "
           f"pulados pela planilha: {len(pulados)}")
     print(f"Vai processar agora: {len(fila)} (limite {args.limite})")
     if not config.CONFERIR_HISTORICO_EXISTENTE:
@@ -771,79 +1260,25 @@ def main() -> int:
     print("=" * 70)
 
     if not fila:
-        print("\nNada a fazer.")
-        return 0
+        return rodada.encerrar("nada_a_fazer")
 
-    # Confere o ambiente ANTES de tocar em qualquer cliente.
-    try:
-        ui.exigir_sessao_unica()
-        ui.dispensar_erro_nettalk()
-
-        # Caixa de dialogo aberta trava a janela inteira e faz tudo falhar de
-        # um jeito confuso (campo que nao aceita texto, botao que nao clica).
-        # Se sobrou uma pergunta de cancelamento de uma rodada anterior, ela e
-        # respondida; qualquer outra pergunta e assunto do operador.
-        # Podem estar empilhadas: cada Cancelar de uma rodada anterior deixou
-        # a sua. Responde ate esvaziar.
-        for _ in range(10):
-            pendentes = ui.dialogos_abertos()
-            if not pendentes:
-                break
-            _, texto = pendentes[0]
-            if "cancelar" not in ui.normalizar(texto).lower():
-                break  # pergunta que nao e nossa: exigir_tela_livre reclama
-            print(f"Respondendo caixa pendente: {texto[:70]}")
-            if ui.responder_pergunta(resposta_sim=True, espera=2) is None:
-                break
-            time.sleep(0.4)
-        ui.exigir_tela_livre()
-
-        # Uma rodada que parou no meio deixa telas abertas, e elas atrapalham a
-        # proxima. Fechamos so as que o proprio robo abre. O formulario de
-        # historico vai no Cancelar: se sobrou aberto e porque nao chegou a ser
-        # gravado, entao nao ha nada a perder.
-        for nome, botao in (
-            ("historico_form", config.HISTORICO["btn_cancelar"]),
-            ("historico_lista", config.HISTORICO_LISTA["btn_fechar"]),
-        ):
-            for _ in range(3):
-                abertas = ui.telas(nome)
-                if not abertas:
-                    break
-                print(f"Fechando uma tela de {nome} que ficou aberta.")
-                try:
-                    ui.clicar(abertas[0], botao)
-                    time.sleep(1.0)
-                    # O Cancelar do formulario pergunta "tem certeza?" - Sim.
-                    ui.responder_pergunta(resposta_sim=True, espera=2)
-                    time.sleep(0.5)
-                except ui.ErroDeTela:
-                    break
-
-        ui.exigir_tela_livre()
-        conferir_filtro(ui.tela("atendimento"))
-        print("\nAmbiente conferido: uma sessao, filtro por Contrato.")
-    except ui.ErroDeTela as erro:
-        print(f"\nERRO: {erro}")
-        return 1
+    if args.valendo:
+        registro.testar_escrita()
+    preparar_ambiente()
 
     if args.valendo and not args.sim:
         print("\nIsso vai criar historico e ordem de servico de verdade, para")
-        print(f"{len(fila)} cliente(s). Digite ABRIR para confirmar: ", end="")
+        print(f"{len(fila)} cliente(s). Digite ABRIR para confirmar: ", end="", flush=True)
         try:
             resposta = input().strip()
         except EOFError:
             resposta = ""
         if resposta != "ABRIR":
-            print("Cancelado.")
-            return 1
+            return rodada.encerrar("cancelado")
         print()
     elif args.valendo:
         print(f"\nConfirmacao dispensada (--sim). Abrindo {len(fila)} cliente(s) de verdade.\n")
 
-    # Teclas de parada. Ligadas so agora, na ultima linha antes do robo tomar
-    # a tela: dali em diante o operador nao alcanca mais o mouse.
-    teclas = parada.iniciar()
     print("=" * 70)
     if teclas:
         print("PARA INTERROMPER, a qualquer momento (funciona sem clicar em nada):")
@@ -856,12 +1291,13 @@ def main() -> int:
         print("ja as usa). Para interromper, feche esta janela preta.")
     print("=" * 70 + "\n")
 
-    contagem: dict[str, int] = {}
+    nao_encontrados = 0
     for posicao, item in enumerate(fila, start=1):
         if pediram_para_parar():
-            print(f"\nParada pedida. Encerrei apos {posicao - 1} cliente(s).")
-            print("Ninguem ficou pela metade - a parada so acontece entre clientes.")
-            break
+            return rodada.encerrar("parada_pedida")
+
+        rodada.posicao, rodada.contrato = posicao, item.contrato
+        rodada.andar()
 
         etiqueta = f"[{posicao}/{len(fila)}] contrato {item.contrato} - {item.nome[:40]}"
         if DETALHADO:
@@ -869,57 +1305,21 @@ def main() -> int:
         else:
             print(f"{etiqueta} ... ", end="", flush=True)
 
-        interrompido = False
-        try:
-            resultado, detalhe = processar(item, args.valendo)
-        except parada.ParadaDeEmergencia as erro:
-            # Nao tenta limpar a tela: o operador pediu para largar, e insistir
-            # e justamente o que ele quis impedir. A proxima rodada fecha o que
-            # tiver ficado aberto.
-            resultado, detalhe = "INTERROMPIDO", str(erro)
-            interrompido = True
-        except ui.ClienteNaoConfere as erro:
-            # Nada foi escrito: da para pular so este e seguir o lote.
-            resultado, detalhe = "NAO ENCONTRADO", str(erro)
-            fechar_historicos()
-        except ui.ErroDeTela as erro:
-            resultado, detalhe = "ERRO", str(erro)
-        except Exception as erro:  # nada pode derrubar o lote inteiro
-            resultado, detalhe = "ERRO", f"{type(erro).__name__}: {erro}"
+        resultado, detalhe, parar = atender(item, args.valendo, rodada)
 
-        if INADIMPLENCIAS:
-            detalhe = (detalhe + "; " if detalhe else "") + "cliente em debito"
-
-        contagem[resultado] = contagem.get(resultado, 0) + 1
         prefixo = "   => " if DETALHADO else ""
-        print(f"{prefixo}{resultado}" + (f" ({detalhe})" if detalhe else ""))
+        print(f"{prefixo}{resultado}" + (f" ({detalhe})" if detalhe else ""), flush=True)
+        rodada.concluir_cliente(item, resultado)
 
-        if args.valendo or resultado in ("PULADO", "ERRO", "NAO ENCONTRADO", "INTERROMPIDO"):
-            registrar(item.contrato, item.nome, resultado, detalhe)
+        if parar:
+            return rodada.encerrar(*parar)
 
-        if interrompido:
-            print("\n  Parei no meio, como voce pediu. Nao mexi em mais nada -")
-            print("  a tela ficou como estava, para voce ver o que aconteceu.")
-            print(f"  CONFIRA O CONTRATO {item.contrato} no i-Manager antes de rodar")
-            print("  de novo: pode ter ficado historico ou OS pela metade. Ele NAO")
-            print("  esta bloqueado no registro.csv, entao volta na proxima rodada.")
-            break
+        nao_encontrados = nao_encontrados + 1 if resultado == "NAO ENCONTRADO" else 0
+        if nao_encontrados >= LIMITE_NAO_ENCONTRADOS:
+            return rodada.encerrar("muitos_nao_encontrados", detalhe)
 
-        if resultado == "ERRO":
-            print("\n  Parando aqui. Um erro de tela costuma deixar o i-Manager")
-            print("  num estado inesperado, e insistir so piora. Confira a tela,")
-            print("  feche o que estiver aberto e rode de novo - o registro.csv")
-            print("  garante que ninguem sera aberto duas vezes.")
-            break
-
-    print("\n" + "=" * 70)
-    print("RESUMO")
-    for resultado, quantidade in sorted(contagem.items()):
-        print(f"  {resultado:<10} {quantidade}")
-    if args.valendo:
-        print(f"\nDetalhes em: {REGISTRO}")
-        print("Nao esqueca de marcar SIM na coluna Aberto da planilha.")
-    return 0
+    sobrou = args.valendo and len(rodada.todos) > len(fila)
+    return rodada.encerrar("limite_atingido" if sobrou else "concluido")
 
 
 if __name__ == "__main__":

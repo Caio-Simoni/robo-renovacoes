@@ -10,6 +10,7 @@ Nao toca no sistema. Serve para conferir, antes de qualquer clique:
 Uso:
     python conferir.py "Renovacoes Agosto 2026.xlsx"
     python conferir.py planilha.csv --amostra 10
+    python conferir.py planilha.xlsx --atendente "ANA TESTE"
 """
 
 from __future__ import annotations
@@ -27,10 +28,20 @@ def main() -> int:
     parser.add_argument("planilha", help="caminho do .xlsx ou .csv")
     parser.add_argument("--amostra", type=int, default=3, help="quantos exemplos mostrar (padrao 3)")
     parser.add_argument("--mes", default=None, help='mes da previsao, ex.: "AGOSTO 2026"')
+    parser.add_argument(
+        "--atendente", default=None,
+        help="conta so as linhas deste responsavel (vazio conta todos; padrao: o de config.py)",
+    )
     args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        # Sem isto a saida vai na tabela do Windows, e um nome com letra fora
+        # dela derruba o programa no print.
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     if args.mes:
         config.MES_PREVISAO = args.mes.strip().upper()
+    if args.atendente is not None:
+        config.RESPONSAVEL = args.atendente.strip() or None
 
     try:
         renovacoes, mapa, cabecalhos = pl.carregar(args.planilha)

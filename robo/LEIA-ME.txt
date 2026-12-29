@@ -32,14 +32,24 @@ COMO USAR (todo mes)
    NAO abra pelo interface.py: funciona, mas deixa uma tela preta
    aberta atras e esconde erro se algo quebrar depois.
 
-4. Na janela:
-      - escreva seu nome como aparece na coluna Responsavel da planilha
-      - escolha a planilha
-      - clique em "Conferir agora" e corrija o que ele apontar
-      - escolha quantas abrir e clique em "ABRIR RENOVACOES"
+4. Na janela, a Ana conduz:
+      - entregue a planilha (arraste ou clique em "Escolher a planilha").
+        Se o formato estiver errado, ela arruma e devolve pronta
+      - escolha o seu nome, que vem da propria planilha
+      - ela confere o i-Manager e diz o que falta arrumar
+      - clique em "Abrir". Durante a rodada, nao mexa no computador
 
-5. No fim, confira o arquivo que termina em  "- RESULTADO.xlsx",
-   na mesma pasta da planilha.
+   Pode fechar a janela: o robo continua, e um aviso no canto da tela
+   diz quando ele parar. Clique no aviso, ou abra de novo pelo icone.
+
+5. No fim, a planilha com "RESULTADO" no nome fica na pasta
+   Documentos, Renovacoes, junto com a pronta e a de continuar.
+
+   Se um contrato ficar pela metade, a Ana diz qual e. Termine ele no
+   i-Manager e clique em "Ja finalizei". So clique em "nao tem nada la"
+   depois de olhar: o robo vai abrir esse contrato de novo.
+
+   Sem o Microsoft Edge, abre a janela antiga, que faz o mesmo sem a Ana.
 
 
 IMPORTANTE
@@ -56,9 +66,18 @@ IMPORTANTE
 
   O bipe confirma que a tecla pegou - nessa hora nao da para ler a tela.
 
-  Quem for parado no meio pelo Ctrl+Alt+X fica marcado como INTERROMPIDO
-  e precisa ser conferido no sistema: pode ter ficado historico ou ordem
-  de servico pela metade.
+  Quem for parado no meio pelo Ctrl+Alt+X, ou por erro, tem dois destinos:
+     antes de gravar     nada foi criado, e ele volta na proxima rodada
+     depois de gravar    fica como CONFERIR: o robo nao mexe mais nele e
+                         diz o que falta terminar a mao
+
+* QUANDO O ROBO PARA ANTES DO FIM, ele deixa pronta a planilha
+  "<nome da planilha> - CONTINUAR.xlsx", ao lado da original, so com quem
+  ainda falta. E so escolher essa planilha e rodar de novo.
+
+* DESTRAVAR UM CONTRATO que ficou como CONFERIR e que, olhando no
+  i-Manager, nao tem ordem de servico nenhuma:
+     python registro.py liberar 12345 "nao tinha ordem de servico"
 
 * O arquivo registro.csv guarda tudo que ja foi aberto, por numero de
   contrato. Ele NAO vem no pacote: nasce sozinho na primeira rodada, ja
@@ -84,8 +103,8 @@ IMPORTANTE
   do computador remoto: o botao fica fora dela e o clique cai no vazio.
   Desde a versao 1.19 ele tenta puxar a janela do i-Manager para dentro
   da tela sozinho; se nao couber, ou se a conexao cair, ele para e avisa
-  com a mensagem certa. Se parar no meio de um cliente, ele fica como
-  ERRO no registro.csv e precisa ser conferido no sistema.
+  com a mensagem certa, dizendo se ficou algum cliente para terminar a
+  mao.
 
 * Comece pequeno num computador novo: rode com 3 ou 5 na primeira vez.
 

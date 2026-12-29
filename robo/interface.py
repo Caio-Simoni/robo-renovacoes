@@ -20,6 +20,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
@@ -853,7 +854,6 @@ class Aplicacao(tk.Tk):
         self.configure(bg=PAPEL)
 
         self.planilha: Path | None = None
-        self.processo: subprocess.Popen | None = None
         self.fila_saida: queue.Queue[str] = queue.Queue()
         self.rodando = False
         self.ambiente_ok = False
@@ -1514,13 +1514,19 @@ class Aplicacao(tk.Tk):
         self.rotulo_planilha.configure(text=self.planilha.name, foreground=GRAFITE, peso="semi")
         self._agendar_passos()
         self._escrever_log(f"Planilha escolhida: {self.planilha}\n")
-        threading.Thread(target=self._conferir_planilha, daemon=True).start()
+        # Tudo que a outra linha de execucao precisa vai por argumento: a
+        # atendente pode trocar a planilha ou o nome enquanto ela trabalha.
+        threading.Thread(
+            target=self._conferir_planilha,
+            args=(self.planilha, self.campo_atendente.get().strip()), daemon=True,
+        ).start()
 
-    def _conferir_planilha(self) -> None:
+    def _conferir_planilha(self, planilha: Path, atendente: str) -> None:
         """Le a planilha e mostra quantos entram - sem tocar no i-Manager."""
         self._barra("conferindo a planilha...")
         self._rodar_script(
-            ["conferir.py", str(self.planilha), "--amostra", "1"], titulo="Conferindo a planilha"
+            ["conferir.py", str(planilha), "--amostra", "1", "--atendente", atendente],
+            titulo="Conferindo a planilha", saida="conferencia.log",
         )
         self._barra("")
 
@@ -1651,6 +1657,20 @@ class Aplicacao(tk.Tk):
             ):
                 return
 
+        try:
+            import registro
+
+            ja_rodando = registro.ocupado()
+        except Exception:
+            ja_rodando = False
+        if ja_rodando:
+            messagebox.showwarning(
+                "Já tem um robô rodando",
+                "Já tem um robô abrindo renovações neste computador.\n\n"
+                "Espere ele terminar, ou pare com Ctrl+Alt+P.",
+            )
+            return
+
         quantos = self.quantidade.get().strip() or "20"
         if not messagebox.askyesno(
             "Confirmar",
@@ -1660,7 +1680,11 @@ class Aplicacao(tk.Tk):
             return
 
         self._salvar_preferencias()
-        (PASTA / "parar.txt").unlink(missing_ok=True)
+        for sobra in ("parar.txt", "fim.json"):
+            try:
+                (PASTA / sobra).unlink(missing_ok=True)
+            except OSError:
+                pass
         self.rodando = True
         self._agendar_passos()
         self.parada_pedida = False
@@ -1672,24 +1696,33 @@ class Aplicacao(tk.Tk):
             ">>>   Ctrl+Alt+X  para agora, no meio              (3 bipes)\n\n"
         )
         threading.Thread(
-            target=self._executar_robo, args=(atendente, quantos), daemon=True
+            target=self._executar_robo, args=(self.planilha, atendente, quantos), daemon=True
         ).start()
 
-    def _executar_robo(self, atendente: str, quantos: str) -> None:
-        self._barra("abrindo renovações...")
-        self._rodar_script(
-            [
-                "robo.py", str(self.planilha), "--valendo", "--sim",
-                "--detalhado", "--limite", quantos, "--atendente", atendente,
-            ],
-            titulo="Abrindo as renovações",
-        )
-        self._rodar_script(
-            ["resultado.py", str(self.planilha)], titulo="Planilha de resultado"
-        )
-        self.after(0, self._terminou)
+    def _executar_robo(self, planilha: Path, atendente: str, quantos: str) -> None:
+        fim: dict = {}
+        saiu = None
+        try:
+            self._barra("abrindo renovações...")
+            self._rodar_script(
+                [
+                    "robo.py", str(planilha), "--valendo", "--sim",
+                    "--detalhado", "--limite", quantos, "--atendente", atendente,
+                ],
+                titulo="Abrindo as renovações", saida="rodada.log",
+            )
+            try:
+                fim = json.loads((PASTA / "fim.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                fim = {}
+            saiu = self._rodar_script(
+                ["resultado.py", str(planilha)], titulo="Planilha de resultado",
+                saida="resultado.log",
+            )
+        finally:
+            self.after(0, lambda: self._terminou(fim, saiu == 0))
 
-    def _terminou(self) -> None:
+    def _terminou(self, fim: dict, tem_resultado: bool) -> None:
         self.rodando = False
         self._agendar_passos()
         self.parada_pedida = False
@@ -1697,11 +1730,23 @@ class Aplicacao(tk.Tk):
         self.botao_parar.configure(state="disabled", text="Parar")
         (PASTA / "parar.txt").unlink(missing_ok=True)
         self._barra("")
-        messagebox.showinfo(
-            "Terminou",
-            "A rodada terminou.\n\nConfira a planilha que termina em "
-            '"- RESULTADO.xlsx", na mesma pasta da planilha original.',
+        # O desfecho e o que o robo escreveu no fim.json. Sem ele, o robo morreu
+        # sem conseguir dizer nada, e isso tambem tem de aparecer.
+        texto = fim.get("mensagem") or (
+            "O robô fechou sem dizer o motivo. Confira no i-Manager o último cliente "
+            "que aparece no andamento e avise o Caio."
         )
+        if fim.get("o_que_fazer"):
+            texto += "\n\n" + fim["o_que_fazer"]
+        if tem_resultado:
+            texto += (
+                '\n\nA planilha com "RESULTADO" no nome está na mesma pasta da original.'
+            )
+        if fim and not fim.get("problema"):
+            messagebox.showinfo(
+                "Terminou" if fim.get("codigo") == "concluido" else "O robô parou", texto)
+        else:
+            messagebox.showwarning("O robô parou", texto)
 
     def _parar(self) -> None:
         # O robo le este arquivo; a palavra "agora" dentro dele vale como
@@ -1729,25 +1774,43 @@ class Aplicacao(tk.Tk):
 
     # -------------------------------------------------------------- apoio
 
-    def _rodar_script(self, argumentos: list[str], titulo: str) -> None:
+    def _rodar_script(self, argumentos: list[str], titulo: str, saida: str) -> int | None:
+        """
+        Roda um script e mostra a saida dele. Devolve o codigo de saida.
+
+        A saida vai para um ARQUIVO, e nao para um cano ligado a esta janela:
+        com cano, fechar a janela fazia o proximo print do robo estourar, no
+        meio de um cliente. Aqui a janela so le o arquivo enquanto ele cresce.
+        """
         # O "§" no comeco da linha vira titulo de secao no andamento.
         self._escrever_log(f"\n§{titulo}\n")
         comando = [python_do_sistema(), "-u"] + argumentos
         criacao = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        ambiente = {**os.environ, "PYTHONIOENCODING": "utf-8:replace"}
+        arquivo = PASTA / saida
         try:
-            self.processo = subprocess.Popen(
-                comando, cwd=str(PASTA), stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                errors="replace", bufsize=1, creationflags=criacao,
-            )
+            with arquivo.open("wb") as destino:
+                processo = subprocess.Popen(
+                    comando, cwd=str(PASTA), stdin=subprocess.DEVNULL, stdout=destino,
+                    stderr=subprocess.STDOUT, env=ambiente, creationflags=criacao,
+                )
         except Exception as erro:
-            self._escrever_log(f"Nao consegui iniciar: {erro}\n")
-            return
+            self._escrever_log(f"Não consegui iniciar: {erro}\n")
+            return None
 
-        for linha in self.processo.stdout:
-            self.fila_saida.put(linha)
-        self.processo.wait()
-        self.processo = None
+        resto = b""
+        with arquivo.open("rb") as leitura:
+            while True:
+                acabou = processo.poll() is not None  # antes de ler: nao perde o fim
+                *linhas, resto = (resto + leitura.read()).split(b"\n")
+                for linha in linhas:
+                    self.fila_saida.put(linha.decode("utf-8", "replace").rstrip("\r") + "\n")
+                if acabou:
+                    break
+                time.sleep(0.15)
+        if resto:
+            self.fila_saida.put(resto.decode("utf-8", "replace") + "\n")
+        return processo.returncode
 
     def _escrever_log(self, texto: str) -> None:
         self.fila_saida.put(texto)
@@ -1782,7 +1845,7 @@ class Aplicacao(tk.Tk):
                 tag = ("aviso",)
             elif "=> ABERTO" in marca or marca.startswith("ABERTO"):
                 tag = ("ok",)
-            elif any(m in marca for m in ("ERRO", "INTERROMPIDO", "NAO ENCONTRADO")):
+            elif any(m in marca for m in ("ERRO", "INTERROMPIDO", "NAO ENCONTRADO", "=> CONFERIR")):
                 tag = ("ruim",)
             else:
                 tag = ()
@@ -1797,11 +1860,14 @@ class Aplicacao(tk.Tk):
         if self.rodando:
             if not messagebox.askyesno(
                 "Ainda rodando",
-                "O robô está abrindo renovações.\n\nFechar agora pode deixar um "
-                "cliente pela metade. Quer mesmo fechar?",
+                "O robô está abrindo renovações, e continua mesmo com a janela fechada. "
+                "Para parar, use Ctrl+Alt+P.\n\n"
+                "Fechando agora, o aviso do fim não aparece e a planilha de resultado "
+                "não é montada. Quer mesmo fechar?",
             ):
                 return
-        (PASTA / "parar.txt").unlink(missing_ok=True)
+        else:
+            (PASTA / "parar.txt").unlink(missing_ok=True)
         self.destroy()
 
 
@@ -1833,6 +1899,11 @@ def ativar_nitidez() -> None:
         pass
 
 
+# Ligado pelo abrir_janela.py na primeira abertura depois de uma atualizacao: ali
+# a falha tem conserto (voltar a versao anterior), entao nao cabe aviso na tela.
+EM_PROVA = False
+
+
 def main() -> int:
     """
     Abre a janela, e se algo estourar na inicializacao, MOSTRA o erro.
@@ -1854,6 +1925,8 @@ def main() -> int:
             (PASTA / "erro.txt").write_text(detalhe, encoding="utf-8")
         except Exception:
             pass
+        if EM_PROVA:
+            raise
 
         try:
             aviso = tk.Tk()

@@ -78,7 +78,7 @@ echo. >> "%RELATORIO%"
 
 REM --- Os modulos do proprio robo ------------------------------
 echo --- MODULOS DO ROBO --- >> "%RELATORIO%"
-for %%M in (config parada planilha ui robo interface) do (
+for %%M in (config parada registro motivos planilha continuacao ui robo atualizador ana_planilha ana ambiente avisar janela interface) do (
     %PYTHON% -c "import %%M" 2>nul && (echo   ok       %%M >> "%RELATORIO%") || (echo   FALHOU   %%M >> "%RELATORIO%")
 )
 echo. >> "%RELATORIO%"

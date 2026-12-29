@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#e3101b"><title>Robô das renovações</title>
+<link rel="icon" type="image/png" href="/icone.png"><link rel="stylesheet" href="/app.css"></head><body>
+<div class="app">
+<aside class="ana">
+ <header><img src="/logo.webp" alt="Pratanet Telecom"><span class="on"><i></i>Ana</span></header>
+ <div class="falas" id="falas" aria-live="polite"></div>
+ <div class="palco" id="palco"><div class="faz" id="faz"></div><div class="fig" id="fig" role="img" aria-label="Ana, assistente da Pratanet"></div></div>
+ <form class="perg" id="perg"><input id="texto" maxlength="300" autocomplete="off" aria-label="Pergunte para a Ana" placeholder="Pergunte para a Ana"><button aria-label="Enviar"><svg width="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></form>
+</aside>
+<main class="obra">
+ <div class="topo"><div><h1 id="tit"></h1><p id="sub"></p></div><div class="ver" id="ver"></div></div>
+ <div class="fibra" id="fibra"><div class="cabo"><b></b></div></div>
+ <section class="mesa" id="mesa"></section>
+</main></div>
+<input type="file" id="arquivo" hidden accept=".xlsx,.xlsm,.xls,.ods,.fods,.csv,.txt,.tsv,.xml,.html,.htm">
+<div class="solte" id="solte" hidden><b>Solta que eu pego!</b></div>
+<div class="caiu" id="caiu" hidden>A janela perdeu o contato com o robô. Feche e abra de novo pelo ícone. Se ele estava trabalhando, continua do mesmo jeito.</div>
+<script src="/app.js"></script></body></html>
