@@ -1,0 +1,124 @@
+AUTOMACAO DE RENOVACOES - PRATANET
+====================================
+
+O QUE ELA FAZ
+-------------
+Para cada cliente da planilha do mes, abre no i-Manager o historico de
+renovacao e a ordem de servico, grava e assume o historico.
+
+
+COMO INSTALAR (uma vez por computador)
+--------------------------------------
+1. Copie esta pasta inteira para o computador (ou para a pasta de rede).
+2. Clique duas vezes em  INSTALAR.bat  e espere terminar.
+   Precisa de internet. Instala o Python e as bibliotecas.
+
+
+COMO USAR (todo mes)
+--------------------
+1. Baixe a planilha do Google Sheets:
+      Arquivo > Fazer download > Microsoft Excel (.xlsx)
+
+2. Deixe o i-Manager assim:
+      - UMA sessao aberta apenas
+      - a tela de Atendimento aberta
+      - o campo "Filtro" da busca de assinantes em "Contrato"
+
+3. Clique duas vezes em  JANELA.pyw   (ou em RENOVACOES.bat, tanto faz)
+
+   Os dois abrem a mesma janela, sem tela preta atras. Se um nao
+   funcionar nesta maquina, use o outro.
+
+   NAO abra pelo interface.py: funciona, mas deixa uma tela preta
+   aberta atras e esconde erro se algo quebrar depois.
+
+4. Na janela:
+      - escreva seu nome como aparece na coluna Responsavel da planilha
+      - escolha a planilha
+      - clique em "Conferir agora" e corrija o que ele apontar
+      - escolha quantas abrir e clique em "ABRIR RENOVACOES"
+
+5. No fim, confira o arquivo que termina em  "- RESULTADO.xlsx",
+   na mesma pasta da planilha.
+
+
+IMPORTANTE
+----------
+* COMO PARAR O ROBO NO MEIO DE UMA RODADA:
+
+     Ctrl+Alt+P   para quando o cliente atual TERMINAR       1 bipe
+                  (ninguem fica pela metade)
+     Ctrl+Alt+X   para AGORA, no meio do cliente             3 bipes
+
+  E pelo teclado porque, com o robo rodando, a tela e dele: ele fica com
+  o foco e mexe o mouse, entao o botao "Parar" da janela nao da para
+  clicar. As teclas funcionam com qualquer janela na frente.
+
+  O bipe confirma que a tecla pegou - nessa hora nao da para ler a tela.
+
+  Quem for parado no meio pelo Ctrl+Alt+X fica marcado como INTERROMPIDO
+  e precisa ser conferido no sistema: pode ter ficado historico ou ordem
+  de servico pela metade.
+
+* O arquivo registro.csv guarda tudo que ja foi aberto, por numero de
+  contrato. Ele NAO vem no pacote: nasce sozinho na primeira rodada, ja
+  com os clientes desta maquina. Depois que existir, NAO APAGUE - e ele
+  que impede abrir o mesmo cliente duas vezes.
+
+* CLIENTE INADIMPLENTE: ao abrir a ordem de servico de um contrato em
+  atraso, o i-Manager avisa "contrato com situacao inadimplente, tem
+  certeza que deseja continuar?". O robo da OK e segue - e o mesmo que
+  se faz a mao. Esses clientes ficam marcados com "cliente em debito"
+  no registro.csv, para dar para saber depois quais foram abertos com o
+  contrato em atraso.
+
+* O robo NAO confere se o cliente ja tem historico de renovacao, aceite
+  de contrato, carta de renovacao ou reajuste. Isso continua sendo
+  conferido na planilha, antes de rodar.
+
+* RODANDO POR ACESSO REMOTO (Area de Trabalho Remota): deixe a janela
+  da conexao MAXIMIZADA a rodada inteira. Nao diminua, nao minimize e
+  nao desconecte com o robo rodando.
+
+  O robo clica com o mouse de verdade, e janela pequena encolhe a tela
+  do computador remoto: o botao fica fora dela e o clique cai no vazio.
+  Desde a versao 1.19 ele tenta puxar a janela do i-Manager para dentro
+  da tela sozinho; se nao couber, ou se a conexao cair, ele para e avisa
+  com a mensagem certa. Se parar no meio de um cliente, ele fica como
+  ERRO no registro.csv e precisa ser conferido no sistema.
+
+* Comece pequeno num computador novo: rode com 3 ou 5 na primeira vez.
+
+
+ATUALIZACAO AUTOMATICA (da versao 1.21 em diante)
+--------------------------------------------------
+Toda vez que a janela abre, o robo procura versao nova na internet. Se
+houver, atualiza sozinho e abre ja atualizado. O registro.csv nao e
+tocado. Sem internet, abre a versao que ja esta no computador.
+
+Com a janela aberta ele nao atualiza: feche e abra de novo.
+
+
+ATUALIZAR UM COMPUTADOR QUE JA TEM (versao 1.20 ou anterior)
+----------------------------------------------------------
+Clique duas vezes em  ATUALIZAR.bat  a partir da pasta NOVA. Ele copia
+por cima da instalacao antiga e PRESERVA o registro.csv daquela maquina.
+
+NUNCA apague a pasta antiga e cole a nova no lugar: o registro.csv nao
+vem no pacote, e perde-lo faz o robo reabrir cliente ja aberto e
+duplicar historico e ordem de servico.
+
+Depois de atualizar, confira a versao no rodape da janela. E o unico
+jeito de saber, olhando a tela, se a maquina pegou o codigo novo.
+
+
+SE DER ERRO
+-----------
+O robo para no primeiro erro e explica o que aconteceu, em vez de
+insistir. Leia a mensagem, corrija o que ela aponta e rode de novo -
+o registro.csv garante que ninguem sera aberto em dobro.
+
+Se a janela nem chegar a abrir, clique duas vezes em
+CONFERIR INSTALACAO.bat. Ele nao toca no i-Manager e nao grava nada
+no sistema: so confere Python, bibliotecas e arquivos, e escreve o
+diagnostico-instalacao.txt. Mande esse arquivo para o Caio.
